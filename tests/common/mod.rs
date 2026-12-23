@@ -37,6 +37,12 @@ pub struct World {
     pub room: f64,
     /// Lux the keyboard adds to the sensor at a given level.
     pub glow: fn(u32) -> f64,
+    /// The hardware level again, to spare the many readings of the light.
+    lit: u32,
+    /// Time the sensor takes to show a change of the keyboard level.
+    pub lag: Duration,
+    /// Hardware levels over time, oldest first; for `lag`.
+    pub history: VecDeque<(Duration, u32)>,
     pub proxy: Option<Fault>,
     pub proxy_override: Option<f64>,
     pub claims: u32,
@@ -69,12 +75,21 @@ impl World {
     }
 
     pub fn set_hardware(&mut self, level: u32) {
+        self.lit = level;
         fs::write(self.led().join("brightness"), format!("{level}\n")).unwrap();
     }
 
     fn sensor_lux(&self) -> f64 {
-        self.proxy_override
-            .unwrap_or_else(|| self.room + (self.glow)(self.hardware()))
+        self.proxy_override.unwrap_or_else(|| {
+            let seen = self.now.saturating_sub(self.lag);
+            let mut past = self.history.iter();
+            let delayed = past.rfind(|(at, _)| *at <= seen).or(self.history.front());
+            let level = match delayed {
+                Some((_, level)) if !self.lag.is_zero() => *level,
+                _ => self.lit,
+            };
+            self.room + (self.glow)(level)
+        })
     }
 
     fn emit(&mut self, event: Event) {
@@ -134,6 +149,11 @@ impl World {
         });
     }
 
+    /// Another program sets the level through UPower. GNOME ignores that.
+    pub fn upower_only(&mut self, level: u32) {
+        self.upower(level, false).unwrap();
+    }
+
     /// The user picks a level in Quick Settings.
     pub fn quick_settings(&mut self, percent: i32) {
         self.idle = Duration::ZERO;
@@ -156,9 +176,34 @@ impl World {
         }
     }
 
-    /// GNOME turns the keyboard off when the session is idle or locked, or
-    /// back on after user input. Not announced.
+    /// The screen locks or unlocks. The keyboard is a separate matter.
+    pub fn lock(&mut self, locked: bool) {
+        self.session.locked = locked;
+        self.emit(Event::Session);
+    }
+
+    /// A second keyboard backlight is plugged in.
+    pub fn plug(&mut self, name: &str) {
+        let path = self.led().with_file_name(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("max_brightness"), "2\n").unwrap();
+        fs::write(path.join("brightness"), "0\n").unwrap();
+    }
+
+    pub fn unplug(&mut self, name: &str) {
+        fs::remove_dir_all(self.led().with_file_name(name)).unwrap();
+    }
+
+    /// The screen goes blank because of idleness or a lock, or comes back
+    /// after user input. GNOME blanks only while its screen shield is active.
     pub fn gnome_idle(&mut self, idle: bool) {
+        self.lock(idle);
+        self.gnome_dim(idle);
+    }
+
+    /// GNOME turns the keyboard off, or back on after user input. Not
+    /// announced. On its own this is the dimming shortly before blanking.
+    pub fn gnome_dim(&mut self, idle: bool) {
         if !idle {
             self.idle = Duration::ZERO;
         }
@@ -258,6 +303,9 @@ impl Laptop {
             max,
             room,
             glow: |_| 0.0,
+            lit: level,
+            lag: Duration::ZERO,
+            history: VecDeque::new(),
             proxy: None,
             proxy_override: None,
             claims: 0,
@@ -271,6 +319,7 @@ impl Laptop {
                 remote: false,
                 seat: "seat0".into(),
                 class: "user".into(),
+                locked: false,
             },
             idle: Duration::ZERO,
             deny: None,
@@ -308,6 +357,11 @@ impl Laptop {
                 let mut world = self.world.borrow_mut();
                 world.now += STEP;
                 world.idle += STEP;
+                let sample = (world.now, world.lit);
+                world.history.push_back(sample);
+                if world.history.len() > 600 {
+                    world.history.pop_front();
+                }
             }
             self.pump();
         }

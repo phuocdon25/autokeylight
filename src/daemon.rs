@@ -136,7 +136,8 @@ fn serve(notices: mpsc::Sender<Notice<Command>>) -> Result<(), String> {
         .map_err(|_| "the control interface stopped".to_owned())?
 }
 
-/// Remembers a pause across a service restart, but not across a logout.
+/// Remembers a pause across a service restart. Systemd removes the directory
+/// when the service is stopped, which includes every logout.
 struct PauseFile(Option<PathBuf>);
 
 impl PauseFile {
@@ -190,9 +191,9 @@ pub fn run(config: Config, sysfs: &Path) -> Result<(), String> {
         ProxyClient(system.clone()),
         BacklightClient {
             system: system.clone(),
-            session,
+            session: session.clone(),
         },
-        LogindClient(system),
+        LogindClient { system, session },
         pause_file.exists(),
     );
 

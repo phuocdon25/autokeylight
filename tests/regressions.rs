@@ -4,7 +4,7 @@ mod common;
 
 use autokeylight::{config::Config, controller::Event, fault::FaultKind, status::Mode};
 use common::{LED, Laptop, fault};
-use std::fs;
+use std::{fs, time::Duration};
 
 // --- sensor ---------------------------------------------------------------
 
@@ -368,7 +368,7 @@ fn locking_the_screen_right_after_input_is_dimming_too() {
     let mut laptop = Laptop::new(5.0);
     laptop.run(6.0);
     laptop.user(|world| {
-        world.idle = std::time::Duration::ZERO; // Super+L
+        world.idle = Duration::ZERO; // Super+L
         world.gnome_idle(true);
     });
     laptop.run(600.0);
@@ -402,7 +402,7 @@ fn stale_off_restored_after_idle_is_corrected() {
     laptop.user(|world| world.gnome_idle(false));
     for _ in 0..12 {
         laptop.run(1.0);
-        laptop.user(|world| world.idle = std::time::Duration::ZERO); // typing
+        laptop.user(|world| world.idle = Duration::ZERO); // typing
     }
     laptop.assert_everywhere(2);
     assert_eq!(laptop.mode(), Mode::Automatic);
@@ -466,16 +466,28 @@ fn session_is_checked_again_right_before_writing() {
 /// Whatever the keyboard adds to the sensor, the controller has to come to
 /// rest, and must still switch off once the room itself is bright.
 fn settles(glow: fn(u32) -> f64) {
+    settles_with(glow, 0.0, 5.0);
+}
+
+fn settles_with(glow: fn(u32) -> f64, lag: f64, stability: f64) {
     for room in (0..70).step_by(3) {
-        let mut laptop = Laptop::new(room as f64);
-        laptop.world.borrow_mut().glow = glow;
-        laptop.run(120.0);
+        let case = format!("room {room}, lag {lag}, stability {stability}");
+        let config = Config {
+            stability_seconds: stability,
+            ..Config::default()
+        };
+        let mut laptop = Laptop::with(room as f64, 2, 0, config);
+        laptop.user(|world| {
+            world.glow = glow;
+            world.lag = Duration::from_secs_f64(lag);
+        });
+        laptop.run(120.0 + 6.0 * (lag + stability));
         let settled = laptop.writes();
-        assert!(settled.len() <= 6, "room {room}: {settled:?}");
+        assert!(settled.len() <= 6, "{case}: {settled:?}");
         laptop.run(600.0);
-        assert_eq!(laptop.writes(), settled, "room {room}: kept toggling");
-        laptop.hold(200.0, 30.0);
-        assert_eq!(laptop.level(), 0, "room {room}: not off");
+        assert_eq!(laptop.writes(), settled, "{case}: kept toggling");
+        laptop.hold(200.0, 30.0 + 3.0 * (lag + stability));
+        assert_eq!(laptop.level(), 0, "{case}: not off");
     }
 }
 
@@ -497,6 +509,95 @@ glow_settles! {
     glow_of_100_lux_at_any_level_settles: |level| if level > 0 { 100.0 } else { 0.0 };
 }
 
+/// Sensor response times and stability settings, including a stability time
+/// shorter than the response.
+macro_rules! slow_glow_settles {
+    ($($name:ident: $lag:expr, $stability:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            settles_with(|level| 8.0 * level as f64, $lag, $stability);
+            settles_with(|level| 27.5 * level as f64, $lag, $stability);
+            settles_with(|level| if level > 0 { 55.0 } else { 0.0 }, $lag, $stability);
+        }
+    )*};
+}
+
+slow_glow_settles! {
+    glow_with_stability_1_and_no_lag_settles: 0.0, 1.0;
+    glow_with_stability_1_and_lag_1_settles: 1.0, 1.0;
+    glow_with_stability_1_and_lag_3_settles: 3.0, 1.0;
+    glow_with_stability_2_and_lag_8_settles: 8.0, 2.0;
+    glow_with_stability_5_and_lag_1_settles: 1.0, 5.0;
+    glow_with_stability_5_and_lag_3_settles: 3.1, 5.0;
+    glow_with_stability_5_and_lag_6_settles: 6.0, 5.0;
+    glow_with_stability_5_and_lag_9_settles: 9.0, 5.0;
+    glow_with_stability_60_and_lag_4_settles: 4.0, 60.0;
+}
+
+#[test]
+fn reviewed_delayed_glow_is_bounded() {
+    let mut laptop = Laptop::new(10.0);
+    laptop.run(5.1);
+    for _ in 0..8 {
+        let lux = if laptop.level() == 0 { 10.0 } else { 65.0 };
+        laptop.run(3.1);
+        laptop.hold(lux, 5.1);
+    }
+    assert!(laptop.writes().len() <= 3, "{:?}", laptop.writes());
+}
+
+/// Slower or stronger than anything that can be learned: the changes must
+/// still become rare instead of going on forever.
+#[test]
+fn unlearnable_feedback_is_damped() {
+    let slow: fn(u32) -> f64 = |level| 27.5 * level as f64;
+    let strong: fn(u32) -> f64 = |level| 400.0 * level as f64;
+    for (lag, glow, stability_seconds) in [
+        (25.0, slow, 5.0),
+        (0.0, strong, 5.0),
+        (0.0, strong, 1.0),
+        (0.0, strong, 60.0),
+    ] {
+        let config = Config {
+            stability_seconds,
+            ..Config::default()
+        };
+        let mut laptop = Laptop::with(10.0, 2, 0, config);
+        laptop.user(|world| {
+            world.glow = glow;
+            world.lag = Duration::from_secs_f64(lag);
+        });
+        laptop.run(3600.0);
+        let first = laptop.writes().len();
+        assert!(first <= 26, "lag {lag}: {first} changes in the first hour");
+        laptop.run(3600.0);
+        let second = laptop.writes().len() - first;
+        assert!(
+            second <= 14,
+            "lag {lag}: {second} changes in the second hour"
+        );
+    }
+}
+
+/// Covering the sensor with a hand looks much like glow. Whatever is learned
+/// from it must not keep the keyboard on in a bright room.
+#[test]
+fn covering_the_sensor_by_hand_does_not_teach_a_glow() {
+    for reaction in [0.5, 1.5, 4.0, 7.0] {
+        for bright in [100.0, 300.0] {
+            let mut laptop = Laptop::new(bright);
+            laptop.run(6.0);
+            for _ in 0..3 {
+                laptop.hold(2.0, 5.1 + reaction);
+                laptop.hold(bright, 5.1 + reaction);
+            }
+            laptop.hold(2.0, 20.0);
+            laptop.hold(bright, 45.0);
+            assert_eq!(laptop.level(), 0, "reaction {reaction}, {bright} lux");
+        }
+    }
+}
+
 #[test]
 fn lamp_switched_on_right_after_the_keyboard_still_counts() {
     let mut laptop = Laptop::new(5.0);
@@ -506,4 +607,336 @@ fn lamp_switched_on_right_after_the_keyboard_still_counts() {
     assert_eq!(laptop.level(), 0);
     laptop.hold(5.0, 6.0);
     assert_eq!(laptop.level(), 2);
+}
+
+// --- agreement with GNOME ----------------------------------------------------------
+
+#[test]
+fn stale_menu_is_corrected_when_the_hardware_already_matches() {
+    let mut laptop = Laptop::new(30.0);
+    laptop.run(6.0);
+    laptop.user(|world| world.set_hardware(0)); // unannounced
+    laptop.run(10.0);
+    assert!(!laptop.status().desktop_sync, "the menu still shows 50 %");
+    laptop.hold(70.0, 10.0);
+    laptop.assert_everywhere(0);
+    let status = laptop.status();
+    assert!(status.desktop_sync);
+    assert_eq!(status.mode, Mode::Automatic);
+    let writes = laptop.writes();
+    laptop.run(300.0);
+    assert_eq!(laptop.writes(), writes, "wrote again although all agree");
+}
+
+#[test]
+fn no_write_when_hardware_and_menu_already_match() {
+    let mut laptop = Laptop::new(100.0);
+    laptop.run(60.0);
+    laptop.assert_everywhere(0);
+    assert!(laptop.world.borrow().attempts.is_empty());
+}
+
+#[test]
+fn failure_to_correct_the_menu_is_reported() {
+    let mut laptop = Laptop::new(30.0);
+    laptop.run(6.0);
+    laptop.user(|world| {
+        world.set_hardware(0);
+        world.deny = Some(fault(FaultKind::Permission, "write denied"));
+    });
+    laptop.run(10.0);
+    laptop.hold(70.0, 10.0);
+    let status = laptop.status();
+    assert_eq!((status.mode, status.desktop_sync), (Mode::Blocked, false));
+    laptop.user(|world| world.deny = None);
+    laptop.run(61.0);
+    laptop.assert_everywhere(0);
+    assert_eq!(laptop.mode(), Mode::Automatic);
+}
+
+/// GNOME's settings daemon goes away just after the level changed.
+#[test]
+fn change_without_a_witness_is_a_choice() {
+    let mut laptop = Laptop::new(5.0);
+    laptop.run(6.0);
+    laptop.user(|world| {
+        world.upower_only(0);
+    });
+    laptop.run(0.5);
+    laptop.user(|world| world.gnome = None);
+    laptop.run(3.0);
+    assert_eq!((laptop.level(), laptop.mode()), (0, Mode::ManualOverride));
+}
+
+// --- rapid choices ------------------------------------------------------------------
+
+#[test]
+fn on_and_off_at_once_is_a_choice() {
+    let mut laptop = Laptop::new(10.0);
+    laptop.run(4.8);
+    laptop.user(|world| {
+        world.quick_settings(100);
+        world.quick_settings(0);
+    });
+    laptop.run(8.0);
+    laptop.assert_everywhere(0);
+    assert_eq!(laptop.mode(), Mode::ManualOverride);
+}
+
+#[test]
+fn on_and_off_at_once_counts_after_automation_used_the_same_levels() {
+    let mut laptop = Laptop::new(5.0);
+    laptop.run(6.0);
+    laptop.hold(100.0, 6.0);
+    assert_eq!(laptop.writes(), [2, 0]);
+    laptop.hold(5.0, 4.8);
+    laptop.user(|world| {
+        world.quick_settings(100);
+        world.quick_settings(0);
+    });
+    laptop.run(8.0);
+    laptop.assert_everywhere(0);
+    assert_eq!(laptop.mode(), Mode::ManualOverride);
+}
+
+#[test]
+fn single_choice_of_a_level_automation_used_is_not_mistaken_for_dimming() {
+    let mut laptop = Laptop::new(100.0);
+    laptop.world.borrow_mut().set_hardware(1);
+    laptop.world.borrow_mut().gnome.as_mut().unwrap().cache = 1;
+    laptop.run(6.0);
+    laptop.hold(5.0, 6.0);
+    assert_eq!(laptop.writes(), [0, 2]);
+    laptop.user(|world| world.quick_settings(0));
+    laptop.run(3.0);
+    assert_eq!(laptop.mode(), Mode::ManualOverride);
+}
+
+#[test]
+fn old_confirmations_do_not_become_choices() {
+    let confirm = |percent| Event::Desktop {
+        percent,
+        source: "set property".into(),
+    };
+    // Both confirmations arrive late, together and in order.
+    let mut laptop = Laptop::new(30.0);
+    laptop.world.borrow_mut().hold_notifications = true;
+    laptop.run(5.0);
+    laptop.hold(5.0, 5.0);
+    assert_eq!(laptop.writes(), [1, 2]);
+    let held: Vec<_> = laptop.world.borrow_mut().held.drain(..).collect();
+    laptop.world.borrow_mut().hold_notifications = false;
+    laptop.world.borrow_mut().events.extend(held);
+    laptop.run(2.0);
+    assert_eq!(laptop.mode(), Mode::Automatic);
+    // Repeats of the older and of the current one, much later.
+    laptop.run(40.0);
+    laptop.event(confirm(50));
+    laptop.run(3.0);
+    laptop.event(confirm(100));
+    laptop.event(confirm(100));
+    laptop.run(3.0);
+    assert_eq!((laptop.level(), laptop.mode()), (2, Mode::Automatic));
+    assert_eq!(laptop.writes(), [1, 2]);
+}
+
+// --- lock screen --------------------------------------------------------------------
+
+#[test]
+fn nothing_is_written_while_locked() {
+    for blank in [true, false] {
+        let mut laptop = Laptop::new(100.0);
+        laptop.run(6.0);
+        laptop.user(|world| {
+            if blank {
+                world.gnome_idle(true)
+            } else {
+                world.lock(true)
+            }
+        });
+        laptop.hold(5.0, 120.0);
+        assert_eq!((laptop.level(), laptop.mode()), (0, Mode::Locked));
+        assert_eq!(
+            laptop.world.borrow().claims,
+            0,
+            "sensor in use while locked"
+        );
+        laptop.user(|world| {
+            if blank {
+                world.gnome_idle(false)
+            } else {
+                world.lock(false)
+            }
+        });
+        laptop.run(4.8);
+        assert!(
+            laptop.writes().is_empty(),
+            "no full countdown after unlocking"
+        );
+        laptop.run(0.4);
+        laptop.assert_everywhere(2);
+        assert_eq!(laptop.mode(), Mode::Automatic);
+    }
+}
+
+#[test]
+fn lock_cancels_a_countdown_even_if_its_signal_is_missing() {
+    let mut laptop = Laptop::new(5.0);
+    laptop.run(4.0);
+    laptop.user(|world| world.session.locked = true);
+    laptop.run(60.0);
+    assert!(laptop.world.borrow().attempts.is_empty());
+    assert_eq!(laptop.mode(), Mode::Locked);
+}
+
+#[test]
+fn choice_made_on_the_lock_screen_is_kept() {
+    let mut laptop = Laptop::new(100.0);
+    laptop.run(6.0);
+    laptop.user(|world| world.lock(true));
+    laptop.run(5.0);
+    laptop.user(|world| world.firmware_key(2));
+    laptop.run(5.0);
+    laptop.user(|world| world.lock(false));
+    laptop.run(30.0);
+    assert_eq!((laptop.level(), laptop.mode()), (2, Mode::ManualOverride));
+}
+
+#[test]
+fn earlier_choice_survives_a_lock() {
+    let mut laptop = Laptop::new(5.0);
+    laptop.run(6.0);
+    laptop.user(|world| world.quick_settings(0));
+    laptop.run(5.0);
+    laptop.user(|world| world.gnome_idle(true));
+    laptop.run(60.0);
+    laptop.user(|world| world.gnome_idle(false));
+    laptop.run(30.0);
+    assert_eq!((laptop.level(), laptop.mode()), (0, Mode::ManualOverride));
+}
+
+#[test]
+fn dimming_before_the_lock_is_recognised() {
+    let mut laptop = Laptop::new(5.0);
+    laptop.run(6.0);
+    laptop.user(|world| world.gnome_dim(true));
+    laptop.run(20.0);
+    assert_eq!((laptop.level(), laptop.mode()), (0, Mode::DesktopIdle));
+    laptop.user(|world| world.gnome_dim(false));
+    laptop.run(10.0);
+    assert_eq!((laptop.level(), laptop.mode()), (2, Mode::Automatic));
+}
+
+// --- hotplug ------------------------------------------------------------------------
+
+#[test]
+fn second_keyboard_stops_automation_until_it_is_gone() {
+    for announced in [true, false] {
+        let mut laptop = Laptop::new(100.0);
+        laptop.run(6.0);
+        laptop.user(|world| world.plug("usb::kbd_backlight"));
+        if announced {
+            laptop.event(Event::Topology);
+        }
+        laptop.hold(10.0, 90.0);
+        assert!(laptop.world.borrow().attempts.is_empty());
+        let status = laptop.status();
+        assert_eq!(status.mode, Mode::Blocked);
+        assert!(
+            status.errors[0].contains("usb::kbd_backlight"),
+            "{status:?}"
+        );
+
+        laptop.user(|world| world.unplug("usb::kbd_backlight"));
+        if announced {
+            laptop.event(Event::Topology);
+            laptop.run(5.2);
+        } else {
+            laptop.run(66.0);
+        }
+        laptop.assert_everywhere(2);
+        assert_eq!(laptop.mode(), Mode::Automatic);
+    }
+}
+
+#[test]
+fn second_keyboard_during_a_countdown_prevents_the_write() {
+    // The countdown ends at 12 s, between the regular checks at 10 and 15 s.
+    let mut laptop = Laptop::new(100.0);
+    laptop.run(7.0);
+    laptop.hold(10.0, 4.5);
+    laptop.user(|world| world.plug("usb::kbd_backlight"));
+    laptop.run(30.0);
+    assert!(laptop.world.borrow().attempts.is_empty());
+}
+
+#[test]
+fn keyboard_can_disappear_and_return() {
+    let mut laptop = Laptop::new(100.0);
+    laptop.world.borrow_mut().proxy_override = Some(100.0);
+    laptop.run(6.0);
+    let led = laptop.world.borrow().led();
+    let away = led.with_file_name("away");
+    fs::rename(&led, &away).unwrap();
+    laptop.world.borrow_mut().proxy_override = Some(5.0);
+    laptop
+        .controller
+        .handle(Event::Topology, laptop.world.borrow().now);
+    let now = laptop.world.borrow().now;
+    let status = laptop.controller.status(now);
+    assert_eq!((status.mode, status.level), (Mode::Blocked, None));
+    assert!(status.errors[0].contains("no keyboard backlight"));
+    fs::rename(&away, &led).unwrap();
+    laptop.event(Event::Topology);
+    laptop.run(4.7);
+    assert!(laptop.writes().is_empty(), "no full countdown");
+    laptop.run(0.6);
+    assert_eq!(laptop.writes(), [2]);
+}
+
+#[test]
+fn configured_keyboard_keeps_working_beside_a_new_one() {
+    let config = Config {
+        keyboard: Some(LED.into()),
+        ..Config::default()
+    };
+    let mut laptop = Laptop::with(100.0, 2, 0, config);
+    laptop.run(6.0);
+    assert!(laptop.status().desktop_sync);
+    laptop.user(|world| world.plug("usb::kbd_backlight"));
+    laptop.hold(5.0, 6.0);
+    assert_eq!(laptop.level(), 2);
+    // GNOME may control either keyboard now, so it was not involved.
+    assert_eq!(laptop.world.borrow().gnome.as_ref().unwrap().cache, 0);
+    assert!(!laptop.status().desktop_sync);
+}
+
+#[test]
+fn choice_for_one_keyboard_does_not_apply_to_another() {
+    let mut laptop = Laptop::new(30.0);
+    laptop.world.borrow_mut().proxy_override = Some(30.0);
+    laptop.run(6.0);
+    laptop.user(|world| world.quick_settings(0));
+    laptop.run(3.0);
+    assert_eq!(laptop.mode(), Mode::ManualOverride);
+    let led = laptop.world.borrow().led();
+    fs::rename(&led, led.with_file_name("other::kbd_backlight")).unwrap();
+    let now = laptop.world.borrow().now;
+    laptop.controller.handle(Event::Topology, now);
+    laptop.controller.tick(now);
+    let status = laptop.controller.status(now);
+    assert_eq!(status.keyboard.as_deref(), Some("other::kbd_backlight"));
+    assert_eq!(status.mode, Mode::Automatic);
+}
+
+#[test]
+fn second_iio_sensor_stops_automation() {
+    let mut iio = Iio::new().file("iio:device0/in_illuminance_input", "100");
+    iio.0.run(6.0);
+    let mut iio = iio
+        .file("iio:device0/in_illuminance_input", "5")
+        .file("iio:device1/in_illuminance_input", "100");
+    iio.0.run(30.0);
+    assert!(iio.0.world.borrow().attempts.is_empty());
+    assert!(iio.0.status().errors[0].contains("set iio_device"));
 }

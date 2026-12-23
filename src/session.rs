@@ -9,6 +9,8 @@ pub struct Session {
     pub remote: bool,
     pub seat: String,
     pub class: String,
+    /// The screen is locked, or blank without a lock.
+    pub locked: bool,
 }
 
 impl Session {
@@ -42,6 +44,7 @@ mod tests {
             remote: false,
             seat: "seat0".into(),
             class: "user".into(),
+            locked: false,
         };
         assert!(good.may_control().is_ok());
         for bad in [

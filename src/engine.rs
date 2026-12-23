@@ -3,6 +3,15 @@
 use crate::{config::Config, fault::Backoff, glow::Glow};
 use std::time::Duration;
 
+/// Turning brighter this soon after turning darker, on top of the stability
+/// time, suggests a feedback loop.
+const REVERSAL: Duration = Duration::from_secs(60);
+/// Reversals in a row that are still taken for real changes of the light.
+const FREE_REVERSALS: u32 = 2;
+/// Extra time before turning darker, doubled with every further reversal.
+const FIRST_DAMPING: Duration = Duration::from_secs(30);
+const MAX_DAMPING: Duration = Duration::from_secs(600);
+
 /// A reading older than this without confirmation is stale.
 pub const MAX_READING_AGE: Duration = Duration::from_secs(30);
 
@@ -62,6 +71,8 @@ pub struct Gates {
     pub inactive: bool,
     /// GNOME dimmed the keyboard because the user is idle.
     pub dimmed: bool,
+    /// The screen is locked or blank.
+    pub locked: bool,
     /// An outside change is not yet attributed to the user or to idle dimming.
     pub unclassified: bool,
 }
@@ -88,6 +99,8 @@ pub struct Engine {
     glow: Glow,
     /// Maximum level of the keyboard `glow` was learned on.
     glow_max: Option<u32>,
+    reversals: u32,
+    darkened_at: Option<Duration>,
 }
 
 impl Engine {
@@ -104,6 +117,8 @@ impl Engine {
             retry: Backoff::default(),
             glow: Glow::default(),
             glow_max: None,
+            reversals: 0,
+            darkened_at: None,
         }
     }
 
@@ -151,6 +166,7 @@ impl Engine {
     pub fn resume_automation(&mut self) {
         self.manual = None;
         self.glow = Glow::default();
+        self.reversals = 0;
         self.restart();
     }
 
@@ -170,29 +186,30 @@ impl Engine {
 
     /// The level changed without automation doing it and without it being a
     /// user choice (paused, or desktop idle dimming).
-    pub fn set_level(&mut self, level: u32) {
+    pub fn set_level(&mut self, level: u32, now: Duration) {
         if let Some(keyboard) = &mut self.keyboard {
+            self.glow.disturbed(keyboard.0, level, now);
             keyboard.0 = level;
         }
         self.pending = None;
-        self.glow.interrupt();
     }
 
     /// Something changed the level; it is not yet known whether the user did.
-    pub fn outside_level(&mut self, level: u32) {
+    pub fn outside_level(&mut self, level: u32, now: Duration) {
         self.outside.get_or_insert(self.basis());
-        self.set_level(level);
+        self.set_level(level, now);
     }
 
     /// The user chose `level`.
-    pub fn manual_level(&mut self, level: u32) {
+    pub fn manual_level(&mut self, level: u32, now: Duration) {
         let basis = self.outside.take().unwrap_or(self.basis());
         self.manual = Some(basis);
         if let Basis::Target(target) = basis {
             self.automatic = Some(target);
         }
         self.retry.reset();
-        self.set_level(level);
+        self.reversals = 0;
+        self.set_level(level, now);
     }
 
     /// What automation wants right now, including a target still pending: a
@@ -230,7 +247,7 @@ impl Engine {
         self.evaluate(now);
         let pending = self.pending?;
         let (_, max) = self.keyboard?;
-        let stable = now.saturating_sub(pending.since) >= self.config.stability();
+        let stable = now >= pending.since + self.stability(pending.target);
         (stable && self.retry.ready(now)).then(|| pending.target.level(max))
     }
 
@@ -242,11 +259,36 @@ impl Engine {
         self.automatic = Some(pending.target);
         self.manual = None;
         self.retry.reset();
-        if let (Some(keyboard), Some(reading)) = (&mut self.keyboard, self.reading) {
-            if keyboard.0 != level {
-                self.glow.changed(keyboard.0, level, reading.lux, now);
-            }
+        let window = self.config.stability() + REVERSAL;
+        if let (Some(keyboard), Some(reading)) = (&mut self.keyboard, self.reading)
+            && keyboard.0 != level
+        {
+            self.glow.changed(keyboard.0, level, reading.lux, now);
+            let darker = level < keyboard.0;
             keyboard.0 = level;
+            if darker {
+                self.darkened_at = Some(now);
+            } else if self.darkened_at.is_some_and(|at| now < at + window) {
+                self.reversals += 1;
+            } else {
+                self.reversals = 0;
+            }
+        }
+    }
+
+    /// How long `target` has to be stable. Turning darker takes longer after
+    /// repeated reversals, so feedback that was not learned dies down. Turning
+    /// brighter is never delayed: in the dark the keys are needed.
+    fn stability(&self, target: Target) -> Duration {
+        let base = self.config.stability();
+        let darker = self
+            .keyboard
+            .is_some_and(|(level, max)| target.level(max) < level);
+        match self.reversals.checked_sub(FREE_REVERSALS + 1) {
+            Some(extra) if darker => {
+                base + (FIRST_DAMPING.saturating_mul(1 << extra.min(8))).min(MAX_DAMPING)
+            }
+            _ => base,
         }
     }
 
@@ -257,7 +299,13 @@ impl Engine {
 
     /// When [`Self::due`] could next return something.
     pub fn deadline(&self) -> Option<Duration> {
-        let stable = self.pending?.since + self.config.stability();
+        let transition = self.glow.transition().map(|(_, until)| until);
+        self.pending_until().into_iter().chain(transition).min()
+    }
+
+    fn pending_until(&self) -> Option<Duration> {
+        let pending = self.pending?;
+        let stable = pending.since + self.stability(pending.target);
         Some(self.retry.until().map_or(stable, |until| stable.max(until)))
     }
 
@@ -285,10 +333,21 @@ impl Engine {
         }
     }
 
-    /// The target for the current reading; `None` in the hold band or when
-    /// there is no reading.
+    /// The target for the current reading; `None` in the hold band, without a
+    /// reading, or while it depends on how much of the keyboard's own light
+    /// has already arrived at the sensor.
     fn classify(&self) -> Option<Target> {
-        let lux = self.effective_lux()?;
+        let target = self.target_at(self.effective_lux()?);
+        if let Some((previous, _)) = self.glow.transition() {
+            let earlier = (self.lux()? - self.glow.estimate(previous)).max(0.0);
+            if self.target_at(earlier) != target {
+                return None;
+            }
+        }
+        target
+    }
+
+    fn target_at(&self, lux: f64) -> Option<Target> {
         let t = &self.config.thresholds;
         let maximum = if self.automatic == Some(Target::Maximum) {
             t.maximum_until
@@ -332,6 +391,6 @@ impl Engine {
 
     pub fn pending(&self) -> Option<(Target, Duration)> {
         let pending = self.pending?;
-        Some((pending.target, self.deadline()?))
+        Some((pending.target, self.pending_until()?))
     }
 }

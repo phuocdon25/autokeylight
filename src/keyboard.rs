@@ -10,9 +10,13 @@
 //! 2. UPower, then logind, when there is no GNOME, or to correct what the
 //!    first step could not express (see [`Keyboard::write`]).
 
-use crate::fault::{Fault, FaultKind};
+use crate::{
+    announcements::{Announcements, Hardware},
+    fault::{Fault, FaultKind},
+};
 use std::{
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -44,6 +48,8 @@ pub enum Written {
 struct Led {
     name: String,
     path: PathBuf,
+    /// Tells a device from another one that later got the same name.
+    inode: u64,
     max: u32,
     /// GNOME and UPower's legacy object act on "the" keyboard. That is only
     /// certainly this one if there is no other.
@@ -55,8 +61,7 @@ pub struct Keyboard<B> {
     configured: Option<String>,
     pub bus: B,
     led: Option<Led>,
-    /// The last percentage given to GNOME, to recognise its confirmation.
-    own_percent: Option<i32>,
+    announcements: Announcements,
     read_back_delay: Duration,
 }
 
@@ -77,7 +82,7 @@ impl<B: BacklightBus> Keyboard<B> {
             configured,
             bus,
             led: None,
-            own_percent: None,
+            announcements: Announcements::default(),
             read_back_delay: Duration::from_millis(40),
         }
     }
@@ -91,10 +96,22 @@ impl<B: BacklightBus> Keyboard<B> {
     /// Finds the keyboard and returns its current and maximum level.
     pub fn discover(&mut self) -> Result<(u32, u32), Fault> {
         self.led = None;
-        self.own_percent = None;
         self.led = Some(find_led(&self.root, self.configured.as_deref())?);
         let level = self.level()?;
         Ok((level, self.max().unwrap_or_default()))
+    }
+
+    /// Looks at all keyboards again. `false` means that the one in use was
+    /// replaced; an error, that none can be used any more.
+    pub fn still_valid(&mut self) -> Result<bool, Fault> {
+        let found = find_led(&self.root, self.configured.as_deref())?;
+        let led = self.led()?;
+        let same = (&found.name, found.inode, found.max) == (&led.name, led.inode, led.max);
+        if same {
+            // Another keyboard may have come or gone beside a configured one.
+            self.led = Some(found);
+        }
+        Ok(same)
     }
 
     pub fn forget(&mut self) {
@@ -140,14 +157,29 @@ impl<B: BacklightBus> Keyboard<B> {
         self.bus.desktop_percent()
     }
 
-    /// Whether a GNOME notification only confirms our own last write.
-    pub fn is_own_confirmation(&self, percent: i32, source: &str) -> bool {
-        source == "set property" && self.own_percent == Some(percent)
+    /// Whether GNOME's menu shows `level`, or there is no menu to be wrong.
+    pub fn agrees(&mut self, level: u32) -> bool {
+        match (self.desktop_percent(), self.max()) {
+            (Ok(None), _) => true,
+            (Ok(Some(percent)), Some(max)) => percent == to_percent(level, max),
+            _ => false,
+        }
     }
 
-    /// Any later confirmation with that value is no longer ours to claim.
-    pub fn outside_change(&mut self) {
-        self.own_percent = None;
+    /// Whether a GNOME announcement is a user's doing. `moved` tells if the
+    /// hardware is at a level not accounted for yet.
+    pub fn announced_by_user(
+        &mut self,
+        percent: i32,
+        source: &str,
+        moved: bool,
+        now: Duration,
+    ) -> Result<bool, Fault> {
+        let hardware = Hardware {
+            percent: to_percent(self.level()?, self.led()?.max),
+            moved,
+        };
+        Ok(self.announcements.is_user(percent, source, hardware, now))
     }
 
     /// Changes the level from `previous` to `level` and verifies the result.
@@ -158,20 +190,36 @@ impl<B: BacklightBus> Keyboard<B> {
     /// cannot express every level of a 0-255 keyboard. In exactly those two
     /// cases the level is then set directly, which leaves the menu correct
     /// because GNOME already shows the requested value.
-    pub fn write(&mut self, level: u32, previous: u32) -> Result<Written, Fault> {
+    ///
+    /// Also used with `previous` equal to `level`, to correct only the menu.
+    /// GNOME offers no way to do that without writing the level once more.
+    pub fn write(&mut self, level: u32, previous: u32, now: Duration) -> Result<Written, Fault> {
         let led = self.led()?.clone();
         let level = level.min(led.max);
         if self.desktop_percent()?.is_some() {
             let percent = to_percent(level, led.max);
             let nearest = from_percent(percent, led.max);
-            self.own_percent = Some(percent);
-            self.bus.desktop_set(percent)?;
+            self.announcements.writing(percent, now);
+            if let Err(fault) = self.bus.desktop_set(percent) {
+                self.announcements.write_failed();
+                return Err(fault);
+            }
             let actual = self.read_back(nearest)?;
-            if actual == level {
+            let shown = self.bus.desktop_percent()?;
+            let untouched = shown.is_none_or(|p| p == to_percent(nearest, led.max));
+            if actual == level && untouched {
                 return Ok(Written::Verified);
             }
-            let shown = self.bus.desktop_percent()?;
-            let untouched = shown == Some(to_percent(nearest, led.max));
+            if actual == level && self.level()? == level {
+                return Err(Fault::new(
+                    FaultKind::Rejected,
+                    format!(
+                        "{} is at level {level}, but GNOME shows {} %",
+                        led.name,
+                        shown.unwrap_or_default()
+                    ),
+                ));
+            }
             if !untouched || (actual != nearest && actual != previous) {
                 return Ok(Written::Superseded);
             }
@@ -289,10 +337,15 @@ fn open_led(root: &Path, name: String, only: bool) -> Result<Led, Fault> {
             format!("{name} has no adjustable brightness"),
         ));
     }
-    integer(&path.join("brightness"))?;
+    let brightness = path.join("brightness");
+    fs::metadata(&brightness).map_err(|error| Fault::io(&brightness, &error))?;
+    let inode = fs::metadata(&path)
+        .map_err(|error| Fault::io(&path, &error))?
+        .ino();
     Ok(Led {
         name,
         path,
+        inode,
         max,
         only,
     })

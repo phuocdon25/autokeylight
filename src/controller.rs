@@ -8,7 +8,7 @@ use crate::{
     config::Config,
     engine::{Engine, Gates},
     fault::{Backoff, Fault},
-    keyboard::{BacklightBus, Keyboard, Written, to_percent},
+    keyboard::{BacklightBus, Keyboard, Written},
     sensor::{LightProxy, Sensor},
     session::SessionPort,
     status::{Mode, Status},
@@ -19,6 +19,8 @@ use std::{path::Path, time::Duration};
 /// examined for other causes.
 const CLASSIFY_AFTER: Duration = Duration::from_secs(1);
 const SESSION_CHECK: Duration = Duration::from_secs(30);
+/// Nothing is decided while locked, so notifications are enough.
+const LOCKED_KEYBOARD_POLL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -32,14 +34,18 @@ pub enum Event {
     Desktop { percent: i32, source: String },
     /// The machine is about to sleep (`true`) or woke up (`false`).
     Sleep(bool),
-    /// A login session changed.
+    /// A login session changed, or the screen was locked or unlocked.
     Session,
+    /// A device was added or removed.
+    Topology,
 }
 
 pub struct Controller<P, B, S> {
     engine: Engine,
     sensor: Sensor<P>,
     keyboard: Keyboard<B>,
+    /// Name of the keyboard that was controlled last.
+    last_keyboard: Option<String>,
     session: S,
     gates: Gates,
     unclassified_since: Option<Duration>,
@@ -65,6 +71,7 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             engine: Engine::new(config),
             sensor,
             keyboard,
+            last_keyboard: None,
             session,
             gates: Gates {
                 paused,
@@ -134,8 +141,17 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             Event::Light => self.sensor_poll = now,
             Event::Keyboard => self.observe_keyboard(false, now),
             Event::Desktop { percent, source } => {
-                let own = self.keyboard.is_own_confirmation(percent, &source);
-                self.observe_keyboard(!own, now);
+                let moved = self.unclassified_since.is_some()
+                    || self.keyboard.level().ok() != self.engine.level();
+                let user = self
+                    .keyboard
+                    .announced_by_user(percent, &source, moved, now)
+                    .unwrap_or(false);
+                self.observe_keyboard(user, now);
+            }
+            Event::Topology => {
+                self.keyboard_retry.reset();
+                self.check_topology(now);
             }
         }
     }
@@ -152,7 +168,9 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             return;
         }
         self.poll_keyboard(now);
-        self.poll_sensor(now);
+        if !self.gates.locked {
+            self.poll_sensor(now);
+        }
         self.classify(now);
         if let Some(level) = self.engine.due(now) {
             self.apply(level, now);
@@ -170,11 +188,13 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
                 Some(_) => self.keyboard_poll,
                 None => self.keyboard_retry.until().unwrap_or(now),
             });
-            wake = wake.min(if self.sensor.connected() {
-                self.sensor_poll
-            } else {
-                self.sensor_retry.until().unwrap_or(now)
-            });
+            if !self.gates.locked {
+                wake = wake.min(if self.sensor.connected() {
+                    self.sensor_poll
+                } else {
+                    self.sensor_retry.until().unwrap_or(now)
+                });
+            }
             if let Some(since) = self.unclassified_since {
                 wake = wake.min(since + CLASSIFY_AFTER);
             }
@@ -189,9 +209,15 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
 
     fn check_session(&mut self, now: Duration) {
         self.session_poll = now + SESSION_CHECK;
-        let refusal = match self.session.session() {
-            Ok(session) => session.may_control().err().map(str::to_owned),
-            Err(fault) => Some(format!("cannot determine the login session: {fault}")),
+        let (refusal, locked) = match self.session.session() {
+            Ok(session) => (
+                session.may_control().err().map(str::to_owned),
+                session.locked,
+            ),
+            Err(fault) => {
+                let reason = format!("cannot determine the login session: {fault}");
+                (Some(reason), self.gates.locked)
+            }
         };
         let inactive = refusal.is_some();
         self.session_fault = refusal;
@@ -204,6 +230,29 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             self.gates.inactive = inactive;
             self.stand_down(now);
         }
+        if locked != self.gates.locked {
+            self.set_locked(locked, now);
+        }
+    }
+
+    /// While locked, the light is not measured and nothing is written. The
+    /// keyboard is still observed, since its keys work on the lock screen.
+    fn set_locked(&mut self, locked: bool, now: Duration) {
+        note(if locked {
+            "screen locked"
+        } else {
+            "screen unlocked"
+        });
+        self.gates.locked = locked;
+        self.sensor.release();
+        self.sensor_retry.reset();
+        self.sensor_fault = None;
+        self.engine.restart();
+        if !locked {
+            self.gates.dimmed = false;
+            self.keyboard_poll = now;
+        }
+        self.sync_gates(now);
     }
 
     /// Forgets all devices and readings, so that both are acquired afresh.
@@ -235,14 +284,25 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
     fn poll_keyboard(&mut self, now: Duration) {
         if self.engine.level().is_some() {
             if now >= self.keyboard_poll {
+                if !self.check_topology(now) {
+                    return;
+                }
                 self.observe_keyboard(false, now);
                 self.schedule_keyboard_poll(now);
             }
         } else if self.keyboard_retry.ready(now) {
             match self.keyboard.discover() {
                 Ok((level, max)) => {
-                    let name = self.keyboard.name().unwrap_or_default();
+                    let name = self.keyboard.name().unwrap_or_default().to_owned();
                     note(&format!("keyboard {name}, level {level} of {max}"));
+                    if self
+                        .last_keyboard
+                        .replace(name.clone())
+                        .is_some_and(|last| last != name)
+                    {
+                        // Choices and glow belong to the other keyboard.
+                        self.engine.resume_automation();
+                    }
                     self.keyboard_fault = None;
                     self.write_fault = None;
                     self.keyboard_retry.reset();
@@ -256,12 +316,34 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
     }
 
     fn schedule_keyboard_poll(&mut self, now: Duration) {
-        let seconds = if self.keyboard.bus.announces_changes() {
-            5
-        } else {
-            1
-        };
-        self.keyboard_poll = now + Duration::from_secs(seconds);
+        self.keyboard_poll = now
+            + if self.gates.locked {
+                LOCKED_KEYBOARD_POLL
+            } else if self.keyboard.bus.announces_changes() {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(1)
+            };
+    }
+
+    /// Whether the keyboard in use is still the only possible choice. If not,
+    /// it is given up, and looked for again at the next opportunity.
+    fn check_topology(&mut self, now: Duration) -> bool {
+        if self.engine.level().is_none() {
+            return false;
+        }
+        match self.keyboard.still_valid() {
+            Ok(true) => return true,
+            Ok(false) => {
+                note("the keyboard was replaced");
+                self.keyboard.forget();
+                self.engine.set_keyboard(None);
+                self.settle_classification();
+                self.sync_gates(now);
+            }
+            Err(fault) => self.keyboard_lost(fault, now),
+        }
+        false
     }
 
     fn keyboard_lost(&mut self, fault: Fault, now: Duration) {
@@ -285,21 +367,20 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
         };
         if self.gates.paused || self.gates.asleep || self.gates.inactive {
             if level != known {
-                self.keyboard.outside_change();
-                self.engine.set_level(level);
+                self.engine.set_level(level, now);
             }
             return;
         }
         let changed = level != known || self.unclassified_since.is_some();
-        if !changed {
+        // A user may also have left the level and returned to it.
+        if !changed && !user {
             return;
         }
         if user || !matches!(self.keyboard.desktop_percent(), Ok(Some(_))) {
             self.settle_classification();
-            self.keyboard.outside_change();
             self.gates.dimmed = false;
             note(&format!("level {level} chosen by the user"));
-            self.engine.manual_level(level);
+            self.engine.manual_level(level, now);
             self.sync_gates(now);
         } else if level != known {
             // GNOME announces every change a user makes, but not its own idle
@@ -307,7 +388,7 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             if self.unclassified_since.replace(now).is_none() {
                 self.level_before = known;
             }
-            self.engine.outside_level(level);
+            self.engine.outside_level(level, now);
             self.sync_gates(now);
         }
     }
@@ -330,13 +411,13 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             return;
         }
         let since = self.unclassified_since.take().unwrap_or(now);
-        self.keyboard.outside_change();
-        let (Some(level), Some(max)) = (self.engine.level(), self.keyboard.max()) else {
+        let Some(level) = self.engine.level() else {
             return self.sync_gates(now);
         };
         // GNOME caches the level of its own changes. A different cached value
         // means that another program changed the hardware.
-        let by_desktop = self.keyboard.desktop_percent() == Ok(Some(to_percent(level, max)));
+        let by_desktop =
+            matches!(self.keyboard.desktop_percent(), Ok(Some(_))) && self.keyboard.agrees(level);
         match self.keyboard.bus.idle_time() {
             Some(_) if by_desktop => {
                 self.gates.dimmed = level < self.level_before;
@@ -347,7 +428,7 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             _ => {
                 note(&format!("level {level} chosen outside of GNOME"));
                 self.gates.dimmed = false;
-                self.engine.manual_level(level);
+                self.engine.manual_level(level, now);
                 self.sync_gates(now);
             }
         }
@@ -391,38 +472,43 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
     /// Everything the decision was based on is checked again before writing.
     fn apply(&mut self, level: u32, now: Duration) {
         self.check_session(now);
+        if !self.check_topology(now) {
+            return;
+        }
         self.observe_keyboard(false, now);
         self.sensor_poll = now;
         if self.sensor.connected() {
             self.poll_sensor(now);
         }
+        // Closed gates and changed targets are noticed here.
         if self.engine.due(now) != Some(level) {
             return;
         }
         let Some(previous) = self.engine.level() else {
             return;
         };
-        if previous == level {
+        if previous == level && self.keyboard.agrees(level) {
             return self.engine.applied(level, now);
         }
-        match self.keyboard.write(level, previous) {
+        match self.keyboard.write(level, previous, now) {
             Ok(Written::Verified) => {
-                note(&format!("level {previous} -> {level}"));
+                note(&if previous == level {
+                    format!("level {level}, corrected GNOME's menu")
+                } else {
+                    format!("level {previous} -> {level}")
+                });
                 self.write_fault = None;
                 self.engine.applied(level, now);
             }
-            Ok(Written::Superseded) => {
-                self.keyboard.outside_change();
-                match self.keyboard.level() {
-                    Ok(actual) => {
-                        note(&format!(
-                            "level {actual} chosen by the user during a change"
-                        ));
-                        self.engine.manual_level(actual);
-                    }
-                    Err(fault) => self.keyboard_lost(fault, now),
+            Ok(Written::Superseded) => match self.keyboard.level() {
+                Ok(actual) => {
+                    note(&format!(
+                        "level {actual} chosen by the user during a change"
+                    ));
+                    self.engine.manual_level(actual, now);
                 }
-            }
+                Err(fault) => self.keyboard_lost(fault, now),
+            },
             Err(fault) => {
                 report(&mut self.write_fault, fault);
                 self.engine.failed(now);
@@ -433,7 +519,15 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
     // --- status ----------------------------------------------------------
 
     pub fn status(&mut self, now: Duration) -> Status {
-        self.observe_keyboard(false, now);
+        if self.check_topology(now) {
+            self.observe_keyboard(false, now);
+        }
+        let desktop_percent = self.keyboard.desktop_percent().unwrap_or(None);
+        let desktop_sync = desktop_percent.is_some()
+            && self
+                .engine
+                .level()
+                .is_some_and(|level| self.keyboard.agrees(level));
         let pending = self.engine.pending();
         let mut errors: Vec<String> = [&self.keyboard_fault, &self.sensor_fault]
             .into_iter()
@@ -455,6 +549,8 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             Mode::Blocked
         } else if self.gates.dimmed {
             Mode::DesktopIdle
+        } else if self.gates.locked {
+            Mode::Locked
         } else if self.engine.is_manual() {
             Mode::ManualOverride
         } else {
@@ -472,7 +568,8 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             automatic_target: self.engine.automatic().map(|t| t.name().into()),
             pending_target: pending.map(|(target, _)| target.name().into()),
             pending_seconds: pending.map(|(_, at)| at.saturating_sub(now).as_secs_f64()),
-            desktop_sync: matches!(self.keyboard.desktop_percent(), Ok(Some(_))),
+            desktop_sync,
+            desktop_percent,
             errors,
         }
     }

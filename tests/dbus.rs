@@ -36,6 +36,8 @@ struct State {
     unit: &'static str,
     claimed_by: Option<String>,
     active: bool,
+    locked: bool,
+    blank: bool,
     deny: bool,
     gnome_cache: u32,
     idle_ms: u64,
@@ -110,6 +112,7 @@ impl Bus {
                         Body::Map(map) => bus.reply(&header, &map).await,
                         Body::Paths(paths) => bus.reply(&header, &paths).await,
                         Body::U64(value) => bus.reply(&header, &value).await,
+                        Body::Bool(value) => bus.reply(&header, &value).await,
                         Body::Level(..) => unreachable!(),
                     }
                     .unwrap();
@@ -133,6 +136,7 @@ enum Body {
     Map(HashMap<&'static str, OwnedVariant>),
     Paths(Vec<ObjectPath<'static>>),
     U64(u64),
+    Bool(bool),
     Level(i32, &'static str),
 }
 
@@ -211,6 +215,7 @@ fn system(state: &Shared, path: &str, member: &str, message: &Message) -> Option
                 ("Active", owned(state.active)),
                 ("Remote", owned(false)),
                 ("Class", owned("user")),
+                ("LockedHint", owned(state.locked)),
                 ("Seat", owned(seat)),
             ])))
         }
@@ -242,6 +247,7 @@ fn system(state: &Shared, path: &str, member: &str, message: &Message) -> Option
 fn session(state: &Shared, _: &str, member: &str, message: &Message) -> Option<Reply> {
     let mut state = state.lock().unwrap();
     match member {
+        "GetActive" => reply(Body::Bool(state.blank)),
         "GetIdletime" => reply(Body::U64(state.idle_ms)),
         "Get" => reply(Body::Variant(owned(to_percent(state.gnome_cache, 2)))),
         "Set" if !state.deny => {
@@ -295,6 +301,8 @@ impl Desktop {
             unit: "lux",
             claimed_by: None,
             active: true,
+            locked: false,
+            blank: false,
             deny: false,
             gnome_cache: 0,
             idle_ms: 0,
@@ -312,7 +320,11 @@ impl Desktop {
             system,
         );
         let session = gnome.then(|| {
-            let names = &[GNOME, "org.gnome.Mutter.IdleMonitor"];
+            let names = &[
+                GNOME,
+                "org.gnome.Mutter.IdleMonitor",
+                "org.gnome.Shell.ScreenShield",
+            ];
             session_bus.mock(names, state.clone(), session)
         });
         let mut desktop = Self {
@@ -491,6 +503,83 @@ fn pause_survives_a_restart_and_suspend_stops_writes() {
     assert_eq!(desktop.level(), 2);
     desktop.sleep_signal(false);
     desktop.wait("off", |d| d.level() == 0);
+}
+
+/// Checks the signals and properties of both lock indicators.
+#[test]
+fn locked_or_blank_screen_stops_writes() {
+    let desktop = Desktop::new(true);
+    desktop.wait("half brightness", |d| d.level() == 1);
+
+    desktop.state.lock().unwrap().locked = true;
+    let changed = HashMap::from([("LockedHint", Variant::from(true))]);
+    let body = (
+        "org.freedesktop.login1.Session",
+        changed,
+        Vec::<&str>::new(),
+    );
+    block_on(desktop.system.emit_signal(
+        None::<&str>,
+        "/org/freedesktop/login1/session/_33",
+        PROPERTIES,
+        "PropertiesChanged",
+        &body,
+    ))
+    .unwrap();
+    desktop.wait("the lock", |d| d.status().mode == Mode::Locked);
+
+    // The lock screen wakes up and goes blank again, then unlocks.
+    let blank = |active: bool, locked: bool| {
+        {
+            let mut state = desktop.state.lock().unwrap();
+            state.blank = active;
+            state.locked = locked;
+        }
+        block_on(desktop.session.as_ref().unwrap().emit_signal(
+            None::<&str>,
+            "/org/gnome/ScreenSaver",
+            "org.gnome.ScreenSaver",
+            "ActiveChanged",
+            &active,
+        ))
+        .unwrap();
+    };
+    desktop.light(5.0);
+    blank(true, false);
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!((desktop.level(), desktop.status().mode), (1, Mode::Locked));
+    blank(false, false);
+    desktop.wait("maximum", |d| d.level() == 2);
+}
+
+#[test]
+fn a_second_keyboard_is_noticed_through_upower() {
+    let desktop = Desktop::new(true);
+    desktop.wait("half brightness", |d| d.level() == 1);
+    let leds = desktop.files.path().join("sys/class/leds");
+    let other = leds.join("usb::kbd_backlight");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("max_brightness"), "2").unwrap();
+    fs::write(other.join("brightness"), "0").unwrap();
+    let signal = |member| {
+        let path = ObjectPath::try_from(UPOWER_OBJECT).unwrap();
+        block_on(desktop.system.emit_signal(
+            None::<&str>,
+            "/org/freedesktop/UPower",
+            "org.freedesktop.UPower",
+            member,
+            &path,
+        ))
+        .unwrap();
+    };
+    signal("DeviceAdded");
+    desktop.wait("the error", |d| d.status().mode == Mode::Blocked);
+    desktop.light(5.0);
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(desktop.level(), 1);
+    fs::remove_dir_all(&other).unwrap();
+    signal("DeviceRemoved");
+    desktop.wait("maximum", |d| d.level() == 2);
 }
 
 #[test]

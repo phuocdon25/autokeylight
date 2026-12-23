@@ -85,6 +85,17 @@ impl<P: LightProxy> Sensor<P> {
     }
 
     pub fn read(&mut self) -> Result<f64, Fault> {
+        if let Some(Source::Iio { device, channel }) = &mut self.source {
+            // Sensors may come and go, and some drivers change the scale.
+            let (found, current) = find_iio(&self.root, self.configured.as_deref())?;
+            if found != *device {
+                return Err(Fault::new(
+                    FaultKind::Missing,
+                    format!("the light sensor {device} was replaced by {found}"),
+                ));
+            }
+            *channel = current;
+        }
         let lux = match &self.source {
             None => return Err(Fault::new(FaultKind::Missing, "no light sensor connected")),
             Some(Source::Proxy) => self.proxy.lux()?,

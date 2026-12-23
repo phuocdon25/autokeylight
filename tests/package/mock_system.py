@@ -38,6 +38,7 @@ mocks = [
             "Active": True,
             "Remote": False,
             "Class": "user",
+            "LockedHint": False,
             "Seat": dbus.Struct(("seat0", dbus.ObjectPath("/seat")), signature="so"),
         },
         [],

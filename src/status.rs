@@ -12,6 +12,8 @@ pub enum Mode {
     /// Another session is in the foreground, or this is not a local desktop.
     Inactive,
     Suspended,
+    /// The screen is locked or blank.
+    Locked,
     /// GNOME dimmed the keyboard because nobody is using the computer.
     DesktopIdle,
     /// Automation cannot work; see `errors`.
@@ -35,8 +37,10 @@ pub struct Status {
     pub automatic_target: Option<String>,
     pub pending_target: Option<String>,
     pub pending_seconds: Option<f64>,
-    /// Whether changes also show up in GNOME Quick Settings.
+    /// Whether GNOME Quick Settings shows this level.
     pub desktop_sync: bool,
+    /// What it shows; `None` if GNOME does not control this keyboard.
+    pub desktop_percent: Option<i32>,
     pub errors: Vec<String>,
 }
 
@@ -48,6 +52,7 @@ impl fmt::Display for Status {
             Mode::Paused => "paused (use `autokeylight resume`)",
             Mode::Inactive => "inactive (this session is not in control)",
             Mode::Suspended => "suspended",
+            Mode::Locked => "waiting (the screen is locked or blank)",
             Mode::DesktopIdle => "waiting (GNOME dimmed the idle keyboard)",
             Mode::Blocked => "blocked (see error)",
         };
@@ -76,8 +81,14 @@ impl fmt::Display for Status {
         if let (Some(target), Some(seconds)) = (&self.pending_target, self.pending_seconds) {
             writeln!(f, "Pending:   {target} in {seconds:.0} s")?;
         }
-        let sync = if self.desktop_sync { "yes" } else { "no" };
-        writeln!(f, "GNOME sync: {sync}")?;
+        match (self.desktop_sync, self.desktop_percent) {
+            (true, _) => writeln!(f, "GNOME sync: yes")?,
+            (false, Some(shown)) => writeln!(
+                f,
+                "GNOME sync: no (it shows {shown} % until the next automatic change)"
+            )?,
+            (false, None) => writeln!(f, "GNOME sync: not available")?,
+        }
         for error in &self.errors {
             writeln!(f, "Error:     {error}")?;
         }

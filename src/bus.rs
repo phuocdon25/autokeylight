@@ -19,6 +19,10 @@ use zbus::{
 };
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Owned by GNOME Shell itself; `org.gnome.ScreenSaver` only relays to it.
+const SHIELD: &str = "org.gnome.Shell.ScreenShield";
+const SHIELD_PATH: &str = "/org/gnome/ScreenSaver";
+const SHIELD_INTERFACE: &str = "org.gnome.ScreenSaver";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 const SENSOR: &str = "net.hadess.SensorProxy";
@@ -43,14 +47,20 @@ const SYSTEM_RULES: &[&str] = &[
      arg0='net.hadess.SensorProxy'",
     "type='signal',sender='org.freedesktop.UPower',\
      path_namespace='/org/freedesktop/UPower/KbdBacklight'",
+    "type='signal',sender='org.freedesktop.UPower',path='/org/freedesktop/UPower',\
+     interface='org.freedesktop.UPower'",
     "type='signal',sender='org.freedesktop.login1',\
      interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
     "type='signal',sender='org.freedesktop.login1',\
      path_namespace='/org/freedesktop/login1/session',\
      interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
 ];
-const SESSION_RULES: &[&str] = &["type='signal',sender='org.gnome.SettingsDaemon.Power',\
-     interface='org.gnome.SettingsDaemon.Power.Keyboard',member='BrightnessChanged'"];
+const SESSION_RULES: &[&str] = &[
+    "type='signal',sender='org.gnome.SettingsDaemon.Power',\
+     interface='org.gnome.SettingsDaemon.Power.Keyboard',member='BrightnessChanged'",
+    "type='signal',sender='org.gnome.Shell.ScreenShield',path='/org/gnome/ScreenSaver',\
+     interface='org.gnome.ScreenSaver',member='ActiveChanged'",
+];
 
 /// A message for the main loop.
 pub enum Notice<C> {
@@ -142,6 +152,8 @@ fn translate(message: &Message) -> Option<Event> {
         ("org.freedesktop.DBus", "NameOwnerChanged") => Some(Event::SensorService),
         // Every change is announced twice; the older signal is redundant.
         (UPOWER_KBD, "BrightnessChangedWithSource") => Some(Event::Keyboard),
+        (UPOWER, "DeviceAdded" | "DeviceRemoved") => Some(Event::Topology),
+        (SHIELD_INTERFACE, "ActiveChanged") => Some(Event::Session),
         ("org.freedesktop.login1.Manager", "PrepareForSleep") => {
             Some(Event::Sleep(message.body().deserialize().ok()?))
         }
@@ -263,16 +275,42 @@ impl ProxyClient {
     }
 }
 
-pub struct LogindClient(pub Connection);
+pub struct LogindClient {
+    pub system: Connection,
+    pub session: Connection,
+}
+
+impl LogindClient {
+    /// GNOME sets logind's locked hint when it locks, and activates its screen
+    /// shield when the screen goes blank. Blanking without a lock only does
+    /// the latter; waking up at the lock screen only reverts the latter; and
+    /// while locking, the hint comes first. So either one counts.
+    fn screen_blank(&self) -> Result<bool, Fault> {
+        if !running(&self.session, SHIELD) {
+            return Ok(false);
+        }
+        call(
+            &self.session,
+            SHIELD,
+            SHIELD_PATH,
+            SHIELD_INTERFACE,
+            "GetActive",
+            &(),
+        )
+        .and_then(|reply| reply.body().deserialize())
+        .map_err(|error| fault(SHIELD, &error))
+    }
+}
 
 impl SessionPort for LogindClient {
     fn session(&mut self) -> Result<Session, Fault> {
-        let mut all = properties(&self.0, LOGIND, LOGIND_AUTO, LOGIND_SESSION)?;
+        let mut all = properties(&self.system, LOGIND, LOGIND_AUTO, LOGIND_SESSION)?;
         let (seat, _): (String, OwnedObjectPath) = take(&mut all, LOGIND, "Seat")?;
         Ok(Session {
             active: take(&mut all, LOGIND, "Active")?,
             remote: take(&mut all, LOGIND, "Remote")?,
             class: take(&mut all, LOGIND, "Class")?,
+            locked: take(&mut all, LOGIND, "LockedHint")? || self.screen_blank()?,
             seat,
         })
     }
