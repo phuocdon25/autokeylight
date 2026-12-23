@@ -16,9 +16,9 @@ RestartSec=10
 # Invalid configuration: retrying cannot help.
 RestartPreventExitStatus=78
 Slice=background.slice
-# Keeps a pause across restarts; removed by logind at logout.
+# Keeps a pause across restarts, but not when stopped, as at logout.
 RuntimeDirectory=autokeylight
-RuntimeDirectoryPreserve=yes
+RuntimeDirectoryPreserve=restart
 
 # Local D-Bus and sysfs only: no network, no new privileges.
 RestrictAddressFamilies=AF_UNIX

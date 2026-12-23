@@ -79,8 +79,13 @@ for login in 1 2; do
         "user 'autokeylight status' | tee /dev/stderr | grep -A9 iio-sensor-proxy | grep fake::kbd_backlight"
     check "keyboard turned on" "root 'grep -x 2 /sys/class/leds/fake::kbd_backlight/brightness'"
     if [ "$login" = 1 ]; then
+        user "autokeylight pause"
+        user "systemctl --user restart autokeylight.service"
+        check "pause survives a restart" "user 'autokeylight status --json' | grep '\"mode\":\"paused\"'"
         user "systemctl --user stop graphical-session.target"
         check "stops at logout" "$stopped"
+    else
+        check "pause ended with the logout" "user 'autokeylight status --json' | grep '\"mode\":\"automatic\"'"
     fi
 done
 
