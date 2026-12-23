@@ -44,6 +44,12 @@ Use the first valid light measurement to start a stability timer. Preserve the c
 - Provide documented commands to show status, pause and resume. Pause leaves the current level untouched. Status must identify the sensor source, lux if valid, keyboard, actual and maximum levels, current mode and any blocking error.
 - Operate locally without network access, camera access, keystroke capture or telemetry. Prefer sensor events and use bounded polling only where needed.
 
+### R5 — Two-way sync with GNOME Quick Settings
+
+- Keep the built-in **Keyboard** control in GNOME Quick Settings usable. After an automatic change, its on/off state and any displayed brightness level must match the actual keyboard backlight without reopening the menu. Level 0 is off. Every positive level is on.
+- When the user toggles **Keyboard** or selects a brightness level, update AutoKeyLight status from the resulting hardware level and apply the R4 manual override. While automation is paused, keep reporting the actual level without resuming or writing to the device.
+- Treat notifications confirming an automatic change as acknowledgements, even if repeated. They must neither trigger a manual override nor cause another write. A delayed acknowledgement must never undo a newer manual choice.
+
 ## Acceptance checks
 
 Use simulated devices and a controllable clock for automated tests. Check actual resulting levels and absence of unintended writes. Document a separate physical smoke test and distinguish measured results from simulations.
@@ -59,12 +65,18 @@ Use simulated devices and a controllable clock for automated tests. Check actual
 | A7 | Lose sensor data during a pending change, deny a write, or encounter multiple indistinguishable keyboards | No guessed writes or false success. Status explains the problem. Recovery uses fresh data |
 | A8 | Suspend, change lighting, resume, pause, resume automation and uninstall | No stale or paused writes. Fresh readings drive recovery. No controller remains after removal |
 | A9 | Simulate a sensor reading 10 lux while off and 65 lux solely from keyboard glow while on, then raise room light to 100 lux | Controller settles without recurring toggles and ultimately switches off in the bright room |
+| A10 | On a 0–2 keyboard, keep GNOME Quick Settings open. Hold 10, 30 and 70 lux in sequence for at least 5 seconds each | Hardware and status show 2, 1 and 0. Keyboard shows on, on and off with matching levels where displayed. Automation stays active |
+| A11 | At 30 lux and level 1, turn Keyboard off in Quick Settings. Wait 10 seconds, then hold 10 lux for 5 seconds | Hardware, menu and status stay off at 30 lux. All return to maximum at 10 lux |
+| A12 | Pause automation and change brightness in Quick Settings | Status follows the hardware. Automation stays paused and issues no writes |
+| A13 | Simulate duplicate confirmations for an automatic change to level 1, then deliver a late confirmation after the user selects off | No override from duplicates or extra writes. The manual off choice and status survive the late confirmation |
+
+Verify A10–A12 in a real GNOME session as part of the physical smoke test. Compare the visible control and AutoKeyLight status with an independent hardware brightness reading at each step.
 
 ## Implementation guidance
 
 Rust with a systemd user service is preferred. Keep sensor input, brightness decisions and device writes independently testable. Evaluate session-authorized logind or UPower controls on real hardware. Avoid requiring display capture or a full desktop UI.
 
-Defer adaptive preference learning, idle timers, GTK settings, GNOME Quick Settings and distribution-specific packaging beyond Ubuntu. The initial release should work without training.
+Defer adaptive preference learning, idle timers, GTK settings, a separate AutoKeyLight Quick Settings tile and distribution-specific packaging beyond Ubuntu. The initial release should work without training.
 
 ## Prior work
 
