@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+# After an upgrade, switch running instances to the new version. try-restart
+# does not start the service where it is not running.
+if [ "$1" = configure ] && [ -n "$2" ] && [ -z "$DPKG_ROOT" ] && [ -d /run/systemd/system ]; then
+	deb-systemd-invoke --user daemon-reload >/dev/null || true
+	systemctl --no-legend --plain list-units 'user@*.service' |
+		sed -n 's/^user@\([0-9]*\)\.service.*/\1/p' |
+		while read -r uid; do
+			systemctl --quiet --user --machine="$uid@" try-restart autokeylight.service || true
+		done
+fi

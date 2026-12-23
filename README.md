@@ -1,6 +1,15 @@
 # AutoKeyLight
 
-**Status** — Requirements only. No software or installable package is available yet.
+**Status** — First implementation (0.1.0). It is tested on simulated hardware only. Automatic control on a physical laptop has not been verified yet, see [docs/TESTING.md](docs/TESTING.md).
+
+```sh
+sudo apt install ./autokeylight_0.1.0_amd64.deb   # starts at the next login
+autokeylight status                               # also: pause, resume
+```
+
+[Installation](docs/INSTALL.md) · [Architecture](docs/ARCHITECTURE.md) · [Hardware](docs/HARDWARE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Testing](docs/TESTING.md) · [License (MIT)](LICENSE)
+
+The rest of this document defines the requirements.
 
 AutoKeyLight should turn a laptop keyboard backlight on in dim surroundings and off in bright surroundings. On supported Ubuntu laptops, a user should be able to install one package and get useful behavior without identifying hardware, editing configuration, or running setup commands.
 

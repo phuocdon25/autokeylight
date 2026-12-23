@@ -1,0 +1,27 @@
+Source: autokeylight
+Section: utils
+Priority: optional
+Maintainer: AutoKeyLight contributors <phuocdon25@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), cargo (>= 1.89), rustc (>= 1.89), dbus-daemon
+Standards-Version: 4.7.3
+Homepage: https://github.com/phuocdon25/autokeylight
+Vcs-Git: https://github.com/phuocdon25/autokeylight.git
+Vcs-Browser: https://github.com/phuocdon25/autokeylight
+Rules-Requires-Root: no
+
+Package: autokeylight
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends},
+ default-dbus-session-bus | dbus-session-bus,
+ default-logind | logind,
+ iio-sensor-proxy,
+ upower
+Recommends: gnome-settings-daemon
+Description: automatic keyboard backlight driven by ambient light
+ Turns the keyboard backlight of a laptop on in dim surroundings and off in
+ bright ones, using the built-in ambient light sensor. It finds the sensor and
+ the keyboard by itself and needs no configuration.
+ .
+ The Keyboard control in GNOME Quick Settings keeps working: automatic changes
+ show up there, and a level chosen by hand is respected until the light
+ changes. AutoKeyLight runs as an unprivileged service of the desktop user.
