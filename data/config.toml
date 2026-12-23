@@ -1,0 +1,25 @@
+# AutoKeyLight configuration (optional).
+# Copy to ~/.config/autokeylight/config.toml and restart the service:
+#   systemctl --user restart autokeylight.service
+# The values below are the built-in defaults.
+
+# Seconds a new target must stay unchanged before it is applied (1-300).
+stability_seconds = 5.0
+
+# Only needed when several keyboard backlights are present: a name from
+# /sys/class/leds.
+# keyboard = "platform::kbd_backlight"
+
+# Only needed when iio-sensor-proxy is unavailable and several light sensors
+# are present: a name from /sys/bus/iio/devices.
+# iio_device = "iio:device0"
+
+[thresholds]
+# Below this many lux: maximum brightness.
+maximum_below = 15.0
+# Once at maximum, stay there until at least this many lux.
+maximum_until = 20.0
+# Below this many lux: half brightness.
+half_below = 40.0
+# At or above this many lux: off. Between half_below and off_from: no change.
+off_from = 60.0

@@ -1,0 +1,9 @@
+/target
+/debian/.debhelper
+/debian/autokeylight
+/debian/files
+/debian/debhelper-build-stamp
+/debian/*.substvars
+/debian/*.debhelper
+/debian/*.log
+/debian/cargo-home
