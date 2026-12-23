@@ -43,11 +43,11 @@ P = `tests/package/run.sh`, U = unit tests in `src`.
 | A6 | A `a6_manual_off_lasts_until_the_light_changes` | |
 | A7 | A `a7_*` (4 tests); D `without_gnome_upower_is_used_and_denial_is_reported` | |
 | A8 | A `a8_*` (2 tests); D `pause_survives_a_restart_and_suspend_stops_writes`; P: removal while running | Yes: real suspend |
-| A9 | A `a9_keyboard_glow_does_not_cause_a_loop`; R `glow_of_*` (6 tests), `glow_with_*` (9 tests), `unlearnable_feedback_is_damped` | Yes: real glow |
+| A9 | A `a9_keyboard_glow_does_not_cause_a_loop`; R `glow_of_*` (6 tests), `glow_with_*` (9 tests), `unlearnable_feedback_is_damped`, `gradual_sensors_settle_too`, `random_feedback_settles_*` (4 × 60 cases) | Yes: real glow |
 | A10 | A `a10_quick_settings_follows_automation`; D `gnome_session` | Yes: real menu |
 | A11 | A `a11_turning_off_in_quick_settings_is_a_manual_choice`; D `gnome_session` | Yes: real menu |
 | A12 | A `a12_paused_status_follows_quick_settings` | Yes: real menu |
-| A13 | A `a13_repeated_and_late_confirmations_are_harmless`; R `own_confirmation_arriving_after_dimming_is_not_a_choice`, `old_confirmations_do_not_become_choices`; U `announcements` | |
+| A13 | A `a13_repeated_and_late_confirmations_are_harmless`; R `own_confirmation_arriving_after_dimming_is_not_a_choice`, `old_confirmations_do_not_become_choices`, `repeats_of_several_old_values_do_not_become_choices`, `late_upower_confirmations_do_not_support_a_repeat`, `choice_among_repeats_is_kept`; D `repeats_and_detours_are_told_apart`; U `announcements` | |
 
 ### Requirements
 
@@ -61,19 +61,20 @@ P = `tests/package/run.sh`, U = unit tests in `src`.
 | R2 keyboard discovery; no RGB or other LEDs | R `unusable_keyboards_are_refused`, `configured_keyboard_resolves_ambiguity_without_using_gnome`; A `a7_indistinguishable_keyboards_are_left_alone` |
 | R2 proxy preferred, IIO fallback, units, scaling | A `a2_*`; R `raw_values_use_offset_before_scale`, `processed_values_are_not_scaled_again`, `indexed_channels_can_share_the_scale`; D `vendor_units_fall_back_to_iio` |
 | R2 invalid, stale, uncalibrated or ambiguous data | R `unusable_sensors_are_refused`, `several_sensors_are_ambiguous_unless_configured`, `zero_lux_is_valid_and_bad_proxy_values_are_not`, `a_sensor_that_dies_silently_is_noticed` |
-| R2 devices added or removed later | R `second_keyboard_*` (2 tests), `keyboard_can_disappear_and_return`, `configured_keyboard_keeps_working_beside_a_new_one`, `choice_for_one_keyboard_does_not_apply_to_another`, `second_iio_sensor_stops_automation`; D `a_second_keyboard_is_noticed_through_upower` |
+| R2 devices added or removed later | R `second_keyboard_*` (2 tests), `keyboard_can_disappear_and_return`, `configured_keyboard_keeps_working_beside_a_new_one`, `choice_for_one_keyboard_does_not_apply_to_another`, `replaced_keyboard_starts_afresh_but_a_reconnected_one_does_not`, `keyboard_replaced_during_suspend_starts_afresh`, `glow_is_learned_again_for_a_replaced_keyboard`, `second_iio_sensor_stops_automation`; D `a_second_keyboard_is_noticed_through_upower` |
 | R2 bounded retries | A `a7_denied_write_is_reported_and_retried_slowly` |
 | R3 table, rounding, hysteresis, stability | A `a3_*`, `a4_*`, `a5_*`; R `noise_around_every_threshold_is_quiet`, `hold_band_cancels_a_pending_change` |
 | R3 no change at startup | A `startup_never_changes_the_level_early` |
 | R3 steady sensor | R `steady_sensor_without_events_still_works` |
 | R3 verified writes | A `a7_write_without_effect_is_not_success` |
+| R3 usual response after a changeable time | R `independent_light_changes_are_never_delayed`, `history_does_not_delay_a_later_change`, `lamp_in_step_with_the_keyboard_is_found_out` |
 | R3 glow; real light not suppressed | A `a9_*`; R `glow_of_*`, `glow_with_*`, `reviewed_delayed_glow_is_bounded`, `unlearnable_feedback_is_damped`, `covering_the_sensor_by_hand_does_not_teach_a_glow`, `lamp_switched_on_right_after_the_keyboard_still_counts`; U `glow` |
 | R4 manual override | A `a6_*`; R `hold_band_does_not_end_a_manual_choice`, `choice_during_a_countdown_cancels_it`, `choice_before_the_first_reading_is_kept`, `manual_choice_survives_suspend`, `other_programs_count_as_the_user` |
 | R4, R5 rapid choices | R `on_and_off_at_once_*` (2 tests), `single_choice_of_a_level_automation_used_is_not_mistaken_for_dimming`; U `announcements` |
 | R4 pause survives a restart, ends at logout | P; D `pause_survives_a_restart_and_suspend_stops_writes` |
 | R4 status, pause, resume | D all; A `a8_*`, `a12_*`; R `changes_while_paused_do_not_linger_as_a_choice` |
 | R4 local only | Unit option `RestrictAddressFamilies=AF_UNIX`; by inspection: no camera, input or network code |
-| R5 menu follows automation | A `a10_*`, `a8_firmware_reset_during_suspend_is_repaired`; R `stale_menu_is_corrected_when_the_hardware_already_matches`, `no_write_when_hardware_and_menu_already_match`, `failure_to_correct_the_menu_is_reported` |
+| R5 menu follows automation | A `a10_*`, `a8_firmware_reset_during_suspend_is_repaired`; R `stale_menu_is_corrected_when_the_hardware_already_matches`, `correcting_the_menu_takes_a_single_write`, `no_write_when_hardware_and_menu_already_match`, `failure_to_correct_the_menu_is_reported` |
 | R5 menu changes are manual | A `a11_*`, `a12_*`; R `choice_made_during_a_write_wins`, `returning_to_the_previous_level_during_a_write_is_also_a_choice` |
 | R5 confirmations | A `a13_*` |
 | R5 no unintended override from idle dimming | R `idle_dimming_is_not_a_manual_choice`, `locking_the_screen_right_after_input_is_dimming_too`, `stale_*_restored_after_idle_is_corrected`, `manual_choice_survives_idle_dimming`, `dimming_before_the_lock_is_recognised`, `change_without_a_witness_is_a_choice` |
@@ -88,6 +89,18 @@ P = `tests/package/run.sh`, U = unit tests in `src`.
 | HIGH-03 rapid choices | R `on_and_off_at_once_*`, `single_choice_of_a_level_automation_used_is_not_mistaken_for_dimming`, `old_confirmations_do_not_become_choices`; U `announcements` |
 | MEDIUM-01 lock screen | R `nothing_is_written_while_locked`, `lock_cancels_a_countdown_even_if_its_signal_is_missing`, `choice_made_on_the_lock_screen_is_kept`; D `locked_or_blank_screen_stops_writes` |
 | MEDIUM-02 hotplug | R `second_keyboard_*`, `keyboard_can_disappear_and_return` and those listed under R2; D `a_second_keyboard_is_noticed_through_upower` |
+
+### Findings of the review of 15283f4
+
+| Finding | Regression tests |
+| --- | --- |
+| 1 repeated confirmations | R `repeats_of_several_old_values_do_not_become_choices`, `late_upower_confirmations_do_not_support_a_repeat`, `choice_among_repeats_is_kept`; D `repeats_and_detours_are_told_apart`; U `announcements` |
+| 2 stale damping | R `independent_light_changes_are_never_delayed`, `history_does_not_delay_a_later_change` |
+| 3 sustained cycling | R `unlearnable_feedback_is_damped`, `gradual_sensors_settle_too`, `random_feedback_settles_*`, `lamp_in_step_with_the_keyboard_is_found_out`; U `glow` |
+| 4 replaced keyboard | R `replaced_keyboard_starts_afresh_but_a_reconnected_one_does_not`, `keyboard_replaced_during_suspend_starts_afresh`, `glow_is_learned_again_for_a_replaced_keyboard`; U `keyboard` |
+
+The simulator tells apart dimming (`gnome_dim`), a blank screen (`blank`) and a
+lock (`lock`); `gnome_idle` is a blank screen with dimming, without a lock.
 
 ## Physical smoke test
 

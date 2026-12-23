@@ -24,7 +24,8 @@ journalctl --user -u autokeylight.service -b
 | "waiting (the screen is locked or blank)" | Intended. Automation continues after unlocking. |
 | "… but GNOME shows …" | GNOME did not take over the level. Retried automatically; log out and in if it stays. |
 | Nothing happens between 40 and 60 lux | Intended: this range keeps the level. |
-| The keyboard went off and on once, then stayed on | It learned how much light the keys add to the sensor. |
-| It takes half a minute or longer to switch off | The light went back and forth several times, which looks like the keys lighting the sensor. `status` shows the countdown; `resume` resets it. |
+| The keyboard went off and on once or twice, then stayed on | It learned how much light the keys add to the sensor. |
+| It takes about a minute to switch off, once | A lamp was switched several times in step with the keyboard, which looks like the keys lighting the sensor. It is found out by itself; `resume` does it at once. |
+| A manual choice was lost after replugging a USB keyboard | Without a serial number it cannot be recognised, so it counts as a new keyboard. |
 | It stays on in a bright room | `autokeylight resume` forgets what was learned. Please report it with the status output. |
 | The Keyboard switch shows "off" after a keyboard shortcut turned it on | gnome-settings-daemon 50.0 reports 0 % from its `Toggle` action in both directions. `autokeylight status` is right, and the next change corrects the menu. |

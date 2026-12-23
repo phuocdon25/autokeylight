@@ -88,11 +88,24 @@ announcing either. Taking this for a user's choice would end automation at each 
 blank. While dimmed, nothing is written; after the restore, the light is judged
 afresh. A drop counts as dimming until Mutter's idle time shows input after it.
 
-Quick Settings and AutoKeyLight set the same property, so GNOME announces both
-in the same way. `src/announcements.rs` tells them apart: one confirmation is
-expected per write, in order; further ones with a value AutoKeyLight has used
-are repeats. Any other announcement is a choice, even if the level is already
-back where it was. So is leaving a level and returning to it within a second.
+Quick Settings and AutoKeyLight set the same property, so GNOME announces both in
+the same way, and it repeats an announcement whenever the same value is set
+again. An announcement alone is therefore no proof of a change. But a change that
+really happened is reported twice, independently: by GNOME, and by UPower, which
+did the write. `src/announcements.rs` uses this:
+
+- One confirmation per write is expected from each service, in order.
+- A value AutoKeyLight never set is a choice.
+- If the hardware is at another level than expected, somebody changed it.
+- If it is where it was, a value AutoKeyLight has used before counts as a detour
+  (the user left the level and came back) only if both services report it within
+  a second and neither report is an expected confirmation.
+
+**What remains ambiguous.** If both services repeated the same old value within a
+second, this could not be told from a real detour, since the messages are
+identical. Neither service does so: each sends one message per write. If it
+happened anyway, it would count as a choice, because undoing a real choice is
+worse; `autokeylight resume` or the next change of the light ends it.
 
 ### Lock screen
 
@@ -114,9 +127,16 @@ A key pressed on the lock screen still counts as a manual choice.
 UPower announces keyboard backlights that are added or removed. In addition the
 set is checked every 5 s, before each write and for each status. If a second
 usable keyboard appears, automation stops and reports the ambiguity. When only
-one is left, it starts over with a fresh reading. A manual choice and the
-learned glow are dropped if it is a different keyboard. The same applies to IIO
-sensors, which are searched again with each reading.
+one is left, it starts over with a fresh reading. The same applies to IIO sensors,
+which are searched again with each reading.
+
+A name such as `platform::kbd_backlight` does not identify a keyboard. After a
+suspend or a reconnection, the keyboard counts as the same one if the kernel has
+kept its registration, or if the hardware is provably the same: by Bluetooth
+address, by USB model and serial number, or by its place in the system if it is
+built in. Many USB keyboards have no serial number. They, and everything else
+that cannot be identified, count as replaced. A replaced keyboard starts afresh:
+the manual choice, learned glow and expected confirmations are dropped.
 
 ### Manual override
 
@@ -127,29 +147,45 @@ suspend, but not a restart of the service.
 
 ### Keyboard glow
 
-See `src/glow.rs`. Each automatic change shows how far the reading steps up or
-down with the keyboard, and how long that takes. A level is compensated by the
-smaller of both steps, and only once both directions were seen with a similar
-delay (within 1.5 s). This costs one extra off/on cycle.
+See `src/glow.rs` and `Engine::stable_at`. Each automatic change shows how far
+the reading steps up or down with the keyboard, and after what delay. Once both
+directions were seen, the level is compensated by the smaller step. In the usual
+case this costs one extra off/on cycle, after which nothing changes any more.
 
-- **Measuring time.** A step is measured until the next change, at most 10 s. A
-  feedback loop changes the level only after the step has arrived, so this works
-  for every stability time and for sensor delays up to 10 s.
-- **While the light is on its way.** After a change of a level with known glow,
-  a reading may contain the old or the new light. Until the known delay has
-  passed, a target counts only if both readings of the situation agree.
-- **Not glow.** Steps above 150 lux, and steps with different delays, are taken
-  for room light. The estimate is also limited by the lowest reading seen at
-  that level, which corrects a wrong one.
-- **Damping.** Feedback that cannot be learned (slower, stronger or irregular)
-  is limited by the engine. After the third time in a row that the keyboard has
-  to turn brighter within 60 s, plus the stability time, of turning darker, the
-  next step darker needs 30 s more, then 60 s, up to 10 minutes. Turning
-  brighter is never delayed. A manual choice, `resume` or a normal interval
-  ends this.
+Room light that happens to be switched with the same delay looks exactly the
+same, so an estimate has to earn its trust:
 
-Damping deliberately departs from the plain 5 s of R3 in this one situation,
-because R3 also demands that on/off cycles end.
+| Evidence | Treatment |
+| --- | --- |
+| Both steps within 0.8 s of the change, up to 150 lux | Trusted at once: nobody switches a lamp that fast, twice |
+| Both steps with the same delay (within 1.5 s or a fifth), up to 120 s | Provisional |
+| Similar steps with varying delays, three times in a row | Provisional |
+| Larger steps, if slow | Room light |
+
+A provisional estimate is dropped as soon as a prediction fails: light arrives
+too early, or does not arrive at all. If it alone keeps the keyboard on for 60 s,
+the keyboard is switched off once to see whether the light goes with it. If so,
+the estimate is trusted; if not, it is dropped, and the keyboard is already off.
+A reading below the estimate corrects even a trusted one.
+
+After two reversals within about two minutes of each other, light may still be on
+its way to a slow sensor. Further changes then also wait until the reading has
+clearly moved since the last change, and is steady (at most 30 s). A lamp does
+both at once, so light in the room keeps its 5 s. This is judged by the time since
+the last change and ends by itself; there is no lasting penalty.
+
+**What remains ambiguous.** A lamp of up to 150 lux that is switched on and off
+several times, each time equally long after the keyboard, cannot be told from
+glow by watching. It delays one switch-off by up to about 65 s; then the
+experiment settles it. Only if all these switches follow within 0.8 s is the
+mistake trusted without an experiment. It then ends when the room gets dark
+once, when it gets brighter by another 60 lux, or on `resume`.
+
+**What was simulated.** Delays up to 90 s, gradual sensors, irregular delays, and
+random combinations of these with noise, four brightness ranges and stability
+times from 1 to 20 s. Typical laptops settle after 3 to 5 changes. Extreme
+combinations (delays above 25 s on a gradual sensor) can take many more,
+increasingly rare attempts, up to an hour. After that no change occurred.
 
 ### Freshness
 
