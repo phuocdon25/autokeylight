@@ -42,6 +42,8 @@ struct State {
     gnome_cache: u32,
     idle_ms: u64,
     brightness: PathBuf,
+    /// For UPower to announce what GNOME had it write.
+    system: Option<Connection>,
     /// Services that changed the hardware on AutoKeyLight's behalf.
     writes: Vec<&'static str>,
 }
@@ -259,6 +261,12 @@ fn session(state: &Shared, _: &str, member: &str, message: &Message) -> Option<R
             if state.gnome_cache != level {
                 state.gnome_cache = level;
                 write(&mut state, level, "gnome");
+                let bus = state.system.clone().unwrap();
+                // On the other bus, in no particular order to GNOME's signal.
+                thread::spawn(move || {
+                    let (path, interface, member, body) = upower_signal(UPOWER_LEGACY, level);
+                    block_on(body.emit(&bus, path, interface, member));
+                });
             }
             Some(Reply {
                 body: Body::Empty,
@@ -307,6 +315,7 @@ impl Desktop {
             gnome_cache: 0,
             idle_ms: 0,
             brightness: led.join("brightness"),
+            system: None,
             writes: Vec::new(),
         }));
         let (system_bus, session_bus) = (Bus::start(), Bus::start());
@@ -319,6 +328,7 @@ impl Desktop {
             state.clone(),
             system,
         );
+        state.lock().unwrap().system = Some(system.clone());
         let session = gnome.then(|| {
             let names = &[
                 GNOME,
@@ -503,6 +513,31 @@ fn pause_survives_a_restart_and_suspend_stops_writes() {
     assert_eq!(desktop.level(), 2);
     desktop.sleep_signal(false);
     desktop.wait("off", |d| d.level() == 0);
+}
+
+/// GNOME's repeats alone change nothing; a detour both services report does.
+#[test]
+fn repeats_and_detours_are_told_apart() {
+    let desktop = Desktop::new(true);
+    desktop.wait("half brightness", |d| d.level() == 1);
+    desktop.light(5.0);
+    desktop.wait("maximum", |d| d.level() == 2);
+    desktop.light(100.0);
+    for percent in [50, 100, 50, 100] {
+        let bus = desktop.session.as_ref().unwrap();
+        let body = Body::Level(percent, "set property");
+        block_on(body.emit(bus, GNOME_PATH, GNOME_KBD, "BrightnessChanged"));
+    }
+    desktop.wait("off", |d| d.level() == 0);
+    assert_eq!(desktop.status().mode, Mode::Automatic);
+
+    desktop.light(5.0);
+    thread::sleep(Duration::from_millis(500));
+    desktop.quick_settings(100);
+    desktop.quick_settings(0);
+    thread::sleep(Duration::from_millis(2500));
+    let status = desktop.status();
+    assert_eq!((desktop.level(), status.mode), (0, Mode::ManualOverride));
 }
 
 /// Checks the signals and properties of both lock indicators.

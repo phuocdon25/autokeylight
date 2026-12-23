@@ -26,3 +26,7 @@ unsafe_code = "forbid"
 lto = "thin"
 # Split into the -dbgsym package by dh_strip.
 debug = "line-tables-only"
+
+# The tests simulate many hours.
+[profile.dev.package.autokeylight]
+opt-level = 1

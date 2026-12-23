@@ -151,7 +151,12 @@ fn translate(message: &Message) -> Option<Event> {
         (PROPERTIES, "PropertiesChanged") => Some(Event::Session),
         ("org.freedesktop.DBus", "NameOwnerChanged") => Some(Event::SensorService),
         // Every change is announced twice; the older signal is redundant.
-        (UPOWER_KBD, "BrightnessChangedWithSource") => Some(Event::Keyboard),
+        (UPOWER_KBD, "BrightnessChangedWithSource") => {
+            let level = message.body().deserialize::<(i32, String)>();
+            Some(level.map_or(Event::Keyboard, |(level, _)| {
+                u32::try_from(level).map_or(Event::Keyboard, Event::Written)
+            }))
+        }
         (UPOWER, "DeviceAdded" | "DeviceRemoved") => Some(Event::Topology),
         (SHIELD_INTERFACE, "ActiveChanged") => Some(Event::Session),
         ("org.freedesktop.login1.Manager", "PrepareForSleep") => {
@@ -310,7 +315,8 @@ impl SessionPort for LogindClient {
             active: take(&mut all, LOGIND, "Active")?,
             remote: take(&mut all, LOGIND, "Remote")?,
             class: take(&mut all, LOGIND, "Class")?,
-            locked: take(&mut all, LOGIND, "LockedHint")? || self.screen_blank()?,
+            locked: take(&mut all, LOGIND, "LockedHint")?,
+            blank: self.screen_blank()?,
             seat,
         })
     }

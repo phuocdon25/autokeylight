@@ -3,14 +3,19 @@
 use crate::{config::Config, fault::Backoff, glow::Glow};
 use std::time::Duration;
 
-/// Turning brighter this soon after turning darker, on top of the stability
-/// time, suggests a feedback loop.
-const REVERSAL: Duration = Duration::from_secs(60);
-/// Reversals in a row that are still taken for real changes of the light.
-const FREE_REVERSALS: u32 = 2;
-/// Extra time before turning darker, doubled with every further reversal.
-const FIRST_DAMPING: Duration = Duration::from_secs(30);
-const MAX_DAMPING: Duration = Duration::from_secs(600);
+/// How long a provisional glow estimate may keep the keyboard on before it is
+/// verified by switching off once.
+const VERIFY_AFTER: Duration = Duration::from_secs(60);
+
+/// Two changes in opposite directions within this time, on top of the stability
+/// time, may be feedback.
+const REVERSAL: Duration = Duration::from_secs(120);
+/// So many reversals in a row are suspicious.
+const SUSPICIOUS: u32 = 2;
+/// Even then, an unsteady reading does not hold back a change for longer.
+const UNSTEADY_LIMIT: Duration = Duration::from_secs(30);
+/// The shortest time after which a reading passes for steady.
+const STEADY: Duration = Duration::from_secs(5);
 
 /// A reading older than this without confirmation is stale.
 pub const MAX_READING_AGE: Duration = Duration::from_secs(30);
@@ -61,6 +66,28 @@ struct Reading {
 struct Pending {
     target: Target,
     since: Duration,
+    /// Not wanted for the light, but to verify the glow estimate.
+    experiment: bool,
+}
+
+/// The latest automatic changes, to notice possible feedback.
+#[derive(Debug, Clone, Copy, Default)]
+struct Reversals {
+    count: u32,
+    last: Option<Change>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Change {
+    at: Duration,
+    brighter: bool,
+    /// The reading that led to it.
+    lux: f64,
+}
+
+/// Whether two readings are the same apart from noise.
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= (a.min(b) * 0.1).max(2.0)
 }
 
 /// Conditions under which nothing may be written.
@@ -99,8 +126,9 @@ pub struct Engine {
     glow: Glow,
     /// Maximum level of the keyboard `glow` was learned on.
     glow_max: Option<u32>,
-    reversals: u32,
-    darkened_at: Option<Duration>,
+    reversals: Reversals,
+    /// The reading has been close to this value since then.
+    steady: Option<Reading>,
 }
 
 impl Engine {
@@ -117,8 +145,8 @@ impl Engine {
             retry: Backoff::default(),
             glow: Glow::default(),
             glow_max: None,
-            reversals: 0,
-            darkened_at: None,
+            reversals: Reversals::default(),
+            steady: None,
         }
     }
 
@@ -166,7 +194,7 @@ impl Engine {
     pub fn resume_automation(&mut self) {
         self.manual = None;
         self.glow = Glow::default();
-        self.reversals = 0;
+        self.reversals = Reversals::default();
         self.restart();
     }
 
@@ -175,11 +203,15 @@ impl Engine {
             self.glow.reading(level, lux, now);
         }
         self.reading = Some(Reading { lux, at: now });
+        if self.steady.is_none_or(|steady| !close(lux, steady.lux)) {
+            self.steady = Some(Reading { lux, at: now });
+        }
         self.evaluate(now);
     }
 
     pub fn reading_lost(&mut self) {
         self.reading = None;
+        self.steady = None;
         self.pending = None;
         self.glow.interrupt();
     }
@@ -208,7 +240,6 @@ impl Engine {
             self.automatic = Some(target);
         }
         self.retry.reset();
-        self.reversals = 0;
         self.set_level(level, now);
     }
 
@@ -247,7 +278,7 @@ impl Engine {
         self.evaluate(now);
         let pending = self.pending?;
         let (_, max) = self.keyboard?;
-        let stable = now >= pending.since + self.stability(pending.target);
+        let stable = now >= self.stable_at(pending);
         (stable && self.retry.ready(now)).then(|| pending.target.level(max))
     }
 
@@ -259,36 +290,26 @@ impl Engine {
         self.automatic = Some(pending.target);
         self.manual = None;
         self.retry.reset();
-        let window = self.config.stability() + REVERSAL;
         if let (Some(keyboard), Some(reading)) = (&mut self.keyboard, self.reading)
             && keyboard.0 != level
         {
-            self.glow.changed(keyboard.0, level, reading.lux, now);
-            let darker = level < keyboard.0;
+            let experiment = pending.experiment;
+            self.glow
+                .changed(keyboard.0, level, reading.lux, experiment, now);
+            let brighter = level > keyboard.0;
             keyboard.0 = level;
-            if darker {
-                self.darkened_at = Some(now);
-            } else if self.darkened_at.is_some_and(|at| now < at + window) {
-                self.reversals += 1;
-            } else {
-                self.reversals = 0;
+            let window = self.config.stability() + REVERSAL;
+            match self.reversals.last {
+                Some(last) if now < last.at + window => {
+                    self.reversals.count += u32::from(last.brighter != brighter);
+                }
+                _ => self.reversals.count = 0,
             }
-        }
-    }
-
-    /// How long `target` has to be stable. Turning darker takes longer after
-    /// repeated reversals, so feedback that was not learned dies down. Turning
-    /// brighter is never delayed: in the dark the keys are needed.
-    fn stability(&self, target: Target) -> Duration {
-        let base = self.config.stability();
-        let darker = self
-            .keyboard
-            .is_some_and(|(level, max)| target.level(max) < level);
-        match self.reversals.checked_sub(FREE_REVERSALS + 1) {
-            Some(extra) if darker => {
-                base + (FIRST_DAMPING.saturating_mul(1 << extra.min(8))).min(MAX_DAMPING)
-            }
-            _ => base,
+            self.reversals.last = Some(Change {
+                at: now,
+                brighter,
+                lux: reading.lux,
+            });
         }
     }
 
@@ -305,7 +326,7 @@ impl Engine {
 
     fn pending_until(&self) -> Option<Duration> {
         let pending = self.pending?;
-        let stable = pending.since + self.stability(pending.target);
+        let stable = self.stable_at(pending);
         Some(self.retry.until().map_or(stable, |until| stable.max(until)))
     }
 
@@ -314,23 +335,90 @@ impl Engine {
             self.pending = None;
             return;
         }
-        let Some(target) = self.classify() else {
+        let mut wanted = self.classify();
+        if let Some(target) = wanted {
+            if self.manual == Some(Basis::Unknown) {
+                self.manual = Some(Basis::Target(target));
+                self.automatic = Some(target);
+            }
+            let settled = match self.manual {
+                Some(basis) => basis == Basis::Target(target),
+                None => self.automatic == Some(target),
+            };
+            wanted = wanted.filter(|_| !settled);
+        }
+        let experiment = wanted.is_none();
+        let Some(target) = wanted.or_else(|| self.experiment()) else {
             self.pending = None;
             return;
         };
-        if self.manual == Some(Basis::Unknown) {
-            self.manual = Some(Basis::Target(target));
-            self.automatic = Some(target);
+        if self
+            .pending
+            .is_none_or(|p| (p.target, p.experiment) != (target, experiment))
+        {
+            self.pending = Some(Pending {
+                target,
+                since: now,
+                experiment,
+            });
         }
-        let settled = match self.manual {
-            Some(basis) => basis == Basis::Target(target),
-            None => self.automatic == Some(target),
+    }
+
+    fn stability(&self, pending: Pending) -> Duration {
+        let stability = self.config.stability();
+        if pending.experiment {
+            stability.max(VERIFY_AFTER)
+        } else {
+            stability
+        }
+    }
+
+    /// When `pending` may be applied. After quick changes back and forth, light
+    /// from the keyboard may still be on its way to a slow sensor. Changing the
+    /// level meanwhile would keep it from being measured, so two more things
+    /// are waited for:
+    ///
+    /// - The reading has clearly moved since the last change. If not, nothing new was
+    ///   learned about the light, and the effect of that change is still due.
+    /// - The reading has levelled off.
+    ///
+    /// Light in the room moves the reading, and is steady at once, so it still
+    /// gets the usual response.
+    fn stable_at(&self, pending: Pending) -> Duration {
+        let stable = pending.since + self.stability(pending);
+        let (Some(last), Some(steady), Some(reading)) =
+            (self.reversals.last, self.steady, self.reading)
+        else {
+            return stable;
         };
-        if settled {
-            self.pending = None;
-        } else if self.pending.is_none_or(|pending| pending.target != target) {
-            self.pending = Some(Pending { target, since: now });
+        if self.reversals.count < SUSPICIOUS || pending.since >= last.at + REVERSAL {
+            return stable;
         }
+        let moved = (reading.lux - last.lux).abs();
+        if moved <= (reading.lux.min(last.lux) * 0.3).max(5.0) {
+            return stable.max(last.at + REVERSAL);
+        }
+        let settled = steady.at + self.config.stability().max(STEADY);
+        stable.max(settled.min(stable + UNSTEADY_LIMIT))
+    }
+
+    /// The target without glow compensation, if only an estimate that still
+    /// has to be verified keeps the keyboard brighter than that.
+    fn experiment(&self) -> Option<Target> {
+        let (level, max) = self.keyboard?;
+        if self.manual.is_some()
+            || self.glow.transition().is_some()
+            || !self.glow.provisional(level)
+        {
+            return None;
+        }
+        self.target_at(self.lux()?)
+            .filter(|target| target.level(max) < level)
+    }
+
+    /// The light is measured by another sensor now.
+    pub fn sensor_changed(&mut self) {
+        self.glow = Glow::default();
     }
 
     /// The target for the current reading; `None` in the hold band, without a

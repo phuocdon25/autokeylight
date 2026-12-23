@@ -37,12 +37,22 @@ pub struct World {
     pub room: f64,
     /// Lux the keyboard adds to the sensor at a given level.
     pub glow: fn(u32) -> f64,
+    /// The same at full brightness, proportional to the level. Added to `glow`.
+    pub full_glow: f64,
     /// The hardware level again, to spare the many readings of the light.
     lit: u32,
+    /// Delays to use one after another instead of `lag`, one per change.
+    pub lags: Vec<Duration>,
+    /// Added to the readings, a new one each second.
+    pub noise: Vec<f64>,
+    /// Time constant of a sensor that approaches the new value slowly.
+    pub smoothing: f64,
+    smoothed: Option<f64>,
     /// Time the sensor takes to show a change of the keyboard level.
     pub lag: Duration,
-    /// Hardware levels over time, oldest first; for `lag`.
-    pub history: VecDeque<(Duration, u32)>,
+    /// The level whose light the sensor sees, and those still on their way.
+    seen: u32,
+    arriving: VecDeque<(Duration, u32)>,
     pub proxy: Option<Fault>,
     pub proxy_override: Option<f64>,
     pub claims: u32,
@@ -75,20 +85,32 @@ impl World {
     }
 
     pub fn set_hardware(&mut self, level: u32) {
+        if level != self.lit && !self.lags.is_empty() {
+            self.lag = self.lags.remove(0);
+            self.lags.push(self.lag);
+        }
         self.lit = level;
+        if self.lag.is_zero() && self.arriving.is_empty() {
+            self.seen = level;
+        } else {
+            // Light never overtakes earlier light.
+            let last = self.arriving.back().map_or(Duration::ZERO, |last| last.0);
+            let at = last.max(self.now + self.lag);
+            self.arriving.push_back((at, level));
+        }
         fs::write(self.led().join("brightness"), format!("{level}\n")).unwrap();
+    }
+
+    /// What the sensor is exposed to, as far as it has arrived.
+    fn light(&self) -> f64 {
+        let share = self.seen as f64 / self.max as f64;
+        self.room + (self.glow)(self.seen) + self.full_glow * share
     }
 
     fn sensor_lux(&self) -> f64 {
         self.proxy_override.unwrap_or_else(|| {
-            let seen = self.now.saturating_sub(self.lag);
-            let mut past = self.history.iter();
-            let delayed = past.rfind(|(at, _)| *at <= seen).or(self.history.front());
-            let level = match delayed {
-                Some((_, level)) if !self.lag.is_zero() => *level,
-                _ => self.lit,
-            };
-            self.room + (self.glow)(level)
+            let light = self.smoothed.unwrap_or_else(|| self.light());
+            (light + self.noise[0]).max(0.0)
         })
     }
 
@@ -114,7 +136,7 @@ impl World {
         if ours {
             self.writes.push((self.now, level));
         }
-        self.emit(Event::Keyboard);
+        self.emit(Event::Written(level));
         if ours && let Some(interfere) = self.interfere.take() {
             interfere(self);
         }
@@ -164,7 +186,7 @@ impl World {
     pub fn firmware_key(&mut self, level: u32) {
         self.idle = Duration::ZERO;
         self.set_hardware(level);
-        self.emit(Event::Keyboard);
+        self.emit(Event::Written(level));
         let percent = to_percent(level, self.max);
         if let Some(gnome) = &mut self.gnome {
             gnome.cache = level;
@@ -176,9 +198,16 @@ impl World {
         }
     }
 
-    /// The screen locks or unlocks. The keyboard is a separate matter.
+    /// The user locks or unlocks. Neither the screen nor the keyboard
+    /// necessarily go dark.
     pub fn lock(&mut self, locked: bool) {
         self.session.locked = locked;
+        self.emit(Event::Session);
+    }
+
+    /// The screen goes blank, or comes back. Not necessarily locked.
+    pub fn blank(&mut self, blank: bool) {
+        self.session.blank = blank;
         self.emit(Event::Session);
     }
 
@@ -190,6 +219,29 @@ impl World {
         fs::write(path.join("brightness"), "0\n").unwrap();
     }
 
+    /// The keyboard is registered anew, as after a reconnection. `device` is
+    /// what sysfs says about the hardware: attributes of its directory.
+    pub fn reregister(&mut self, device: Option<&[(&str, &str)]>) {
+        let led = self.led();
+        let level = self.hardware();
+        let old = led.with_file_name(format!("old{}", self.now.as_nanos()));
+        fs::rename(&led, old).unwrap();
+        self.plug(LED);
+        fs::write(led.join("brightness"), format!("{level}\n")).unwrap();
+        self.describe(device);
+        self.emit(Event::Topology);
+    }
+
+    pub fn describe(&mut self, device: Option<&[(&str, &str)]>) {
+        let Some(attributes) = device else { return };
+        let path = self.sysfs.path().join("devices/keyboard");
+        fs::create_dir_all(&path).unwrap();
+        for (name, value) in attributes {
+            fs::write(path.join(name), value).unwrap();
+        }
+        std::os::unix::fs::symlink(path, self.led().join("device")).unwrap();
+    }
+
     pub fn unplug(&mut self, name: &str) {
         fs::remove_dir_all(self.led().with_file_name(name)).unwrap();
     }
@@ -197,7 +249,7 @@ impl World {
     /// The screen goes blank because of idleness or a lock, or comes back
     /// after user input. GNOME blanks only while its screen shield is active.
     pub fn gnome_idle(&mut self, idle: bool) {
-        self.lock(idle);
+        self.blank(idle);
         self.gnome_dim(idle);
     }
 
@@ -303,9 +355,15 @@ impl Laptop {
             max,
             room,
             glow: |_| 0.0,
+            full_glow: 0.0,
             lit: level,
+            lags: Vec::new(),
+            noise: vec![0.0],
+            smoothing: 0.0,
+            smoothed: None,
             lag: Duration::ZERO,
-            history: VecDeque::new(),
+            seen: level,
+            arriving: VecDeque::new(),
             proxy: None,
             proxy_override: None,
             claims: 0,
@@ -320,6 +378,7 @@ impl Laptop {
                 seat: "seat0".into(),
                 class: "user".into(),
                 locked: false,
+                blank: false,
             },
             idle: Duration::ZERO,
             deny: None,
@@ -357,10 +416,21 @@ impl Laptop {
                 let mut world = self.world.borrow_mut();
                 world.now += STEP;
                 world.idle += STEP;
-                let sample = (world.now, world.lit);
-                world.history.push_back(sample);
-                if world.history.len() > 600 {
-                    world.history.pop_front();
+                if world.now.subsec_millis() < 100 {
+                    world.noise.rotate_left(1);
+                }
+                while let Some((at, level)) = world.arriving.front().copied()
+                    && at <= world.now
+                {
+                    world.seen = level;
+                    world.arriving.pop_front();
+                }
+                if world.smoothing > 0.0 {
+                    let old = world.smoothed.take();
+                    let new = world.light();
+                    let share = 1.0 - (-STEP.as_secs_f64() / world.smoothing).exp();
+                    let old = old.unwrap_or(new);
+                    world.smoothed = Some(old + (new - old) * share);
                 }
             }
             self.pump();

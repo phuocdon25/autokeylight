@@ -1,52 +1,101 @@
-//! Tells GNOME's confirmations of our own changes from a user's changes.
+//! Tells the confirmations of our own changes from a user's changes.
 //!
-//! GNOME announces every change with a percentage and a source, but the
-//! property we set is also the one Quick Settings sets, so both carry the
-//! source "set property". A choice must not be missed, even if the user is
-//! back at the old level before we look; and a confirmation must not become a
-//! choice, even if it is late or repeated.
+//! GNOME announces every change with a percentage and a source, but Quick
+//! Settings sets the same property as we do, so both carry the source "set
+//! property". GNOME also repeats itself when a value is set again. Hence an
+//! announcement alone does not prove that something changed. A change that
+//! really happened is announced twice, independently: by GNOME on the session
+//! bus, and by UPower, which did the hardware write, on the system bus.
+//!
+//! So if the level is where we left it, a value we have used ourselves counts
+//! as a user's detour only when both services report it and neither report is
+//! the confirmation of one of our own writes. The two buses are not ordered
+//! relative to each other; either report may come first.
 
 use std::{
     collections::{BTreeSet, VecDeque},
     time::Duration,
 };
 
-/// How long a confirmation is expected after a write.
-const EXPECTED: Duration = Duration::from_secs(10);
-/// Leaving a level and returning to it within this time belongs together.
-const EXCURSION: Duration = Duration::from_secs(1);
+/// How long a confirmation is expected after a write. D-Bus does not lose
+/// messages; this is for services that end before they send one.
+const EXPECTED: Duration = Duration::from_secs(60);
+/// Both reports of one change arrive within this time.
+const TOGETHER: Duration = Duration::from_secs(1);
 
+/// Confirmations still to come, oldest first. Each bus keeps their order.
+#[derive(Debug, Default)]
+struct Expected(VecDeque<(i32, Duration)>);
+
+impl Expected {
+    fn add(&mut self, percent: i32, now: Duration) {
+        self.0.push_back((percent, now));
+    }
+
+    /// Whether `percent` confirms a write.
+    fn take(&mut self, percent: i32, now: Duration) -> bool {
+        self.0.retain(|(_, at)| now < *at + EXPECTED);
+        let found = self.0.iter().position(|(value, _)| *value == percent);
+        if let Some(index) = found {
+            self.0.drain(..=index);
+        }
+        found.is_some()
+    }
+}
+
+/// All levels are percentages, as GNOME expresses them.
 #[derive(Debug, Default)]
 pub struct Announcements {
-    /// Every percentage ever set by us: a repeat may arrive at any time.
+    /// Every value ever set by us: a repeat may arrive at any time.
     written: BTreeSet<i32>,
-    /// Confirmations still to come. D-Bus keeps them in order.
-    expected: VecDeque<(i32, Duration)>,
-    /// An unexplained announcement of a level that is not the current one.
-    excursion: Option<Duration>,
+    from_desktop: Expected,
+    from_upower: Expected,
+    /// The latest reports of a level other than the current one that do not
+    /// confirm a write of ours.
+    desktop_detour: Option<(i32, Duration)>,
+    upower_detour: Option<(i32, Duration)>,
 }
 
 /// What is known about the hardware when an announcement is examined.
 #[derive(Debug, Clone, Copy)]
 pub struct Hardware {
-    /// The current level, as GNOME would express it.
+    /// The current level.
     pub percent: i32,
     /// It differs from the level that was last accounted for.
     pub moved: bool,
 }
 
 impl Announcements {
-    pub fn writing(&mut self, percent: i32, now: Duration) {
+    /// GNOME is about to be asked for `percent`.
+    pub fn writing_desktop(&mut self, percent: i32, now: Duration) {
         self.written.insert(percent);
-        self.expected.push_back((percent, now));
+        self.from_desktop.add(percent, now);
     }
 
-    /// The write failed, so nothing will be announced.
-    pub fn write_failed(&mut self) {
-        self.expected.pop_back();
+    pub fn desktop_failed(&mut self) {
+        self.from_desktop.0.pop_back();
     }
 
-    pub fn is_user(
+    /// UPower is about to write, for us or for GNOME on our behalf.
+    pub fn writing_upower(&mut self, percent: i32, now: Duration) {
+        self.from_upower.add(percent, now);
+    }
+
+    pub fn upower_failed(&mut self) {
+        self.from_upower.0.pop_back();
+    }
+
+    /// The keyboard is another one: nothing seen so far concerns it. Repeats
+    /// of old values stay recognisable.
+    pub fn new_device(&mut self) {
+        *self = Self {
+            written: std::mem::take(&mut self.written),
+            ..Self::default()
+        };
+    }
+
+    /// GNOME announced `percent`. Returns whether a user did it.
+    pub fn from_desktop(
         &mut self,
         percent: i32,
         source: &str,
@@ -57,29 +106,45 @@ impl Announcements {
         if matches!(source, "StepUp" | "StepDown" | "Toggle") {
             return true;
         }
-        let ours = self.written.contains(&percent);
         let by_property = source == "set property";
-        if by_property {
-            self.expected.retain(|(_, at)| now < *at + EXPECTED);
-            if let Some(index) = self.expected.iter().position(|e| e.0 == percent) {
-                self.expected.drain(..=index);
-                return false;
-            }
+        if by_property && self.from_desktop.take(percent, now) {
+            return false;
         }
-        if !ours {
+        if !self.written.contains(&percent) {
             return true;
         }
         if hardware.moved {
             // A repeat of ours does not match a level somebody else set.
             return !by_property || percent == hardware.percent;
         }
-        if percent != hardware.percent {
-            // Our own older level, although the hardware did not move: a
-            // repeat, or the first half of a quick change back and forth.
-            self.excursion = Some(now);
-            return !by_property;
+        if percent == hardware.percent {
+            return false;
         }
-        self.excursion.take().is_some_and(|at| now < at + EXCURSION)
+        self.desktop_detour = Some((percent, now));
+        !by_property || self.is_detour(now)
+    }
+
+    /// UPower announced that it wrote `percent`. Returns whether this
+    /// completes the evidence for a user's detour.
+    pub fn from_upower(&mut self, percent: i32, hardware: Hardware, now: Duration) -> bool {
+        if self.from_upower.take(percent, now) || percent == hardware.percent {
+            return false;
+        }
+        self.upower_detour = Some((percent, now));
+        self.is_detour(now)
+    }
+
+    fn is_detour(&mut self, now: Duration) -> bool {
+        let (Some(desktop), Some(upower)) = (self.desktop_detour, self.upower_detour) else {
+            return false;
+        };
+        let recent = |at: Duration| now < at + TOGETHER;
+        let detour = desktop.0 == upower.0 && recent(desktop.1) && recent(upower.1);
+        if detour {
+            self.desktop_detour = None;
+            self.upower_detour = None;
+        }
+        detour
     }
 }
 
@@ -107,57 +172,105 @@ mod tests {
         }
     }
 
-    /// Both 0 and 50 were set and confirmed.
+    fn write(a: &mut Announcements, percent: i32, now: Duration) {
+        a.writing_desktop(percent, now);
+        a.writing_upower(percent, now);
+    }
+
+    /// 0, 100 and 50 were set and confirmed; 50 is current.
     fn used() -> Announcements {
         let mut a = Announcements::default();
-        for percent in [0, 50] {
-            a.writing(percent, at(0));
-            assert!(!a.is_user(percent, SET, still(percent), at(0)));
+        for percent in [0, 100, 50] {
+            write(&mut a, percent, at(0));
+            assert!(!a.from_upower(percent, still(percent), at(0)));
+            assert!(!a.from_desktop(percent, SET, still(percent), at(0)));
         }
         a
     }
 
     #[test]
-    fn repeats_are_not_choices() {
+    fn repeats_are_not_choices_alone_or_together() {
         let mut a = used();
         for time in [1, 2, 100] {
-            assert!(!a.is_user(50, SET, still(50), at(time)));
+            for percent in [0, 50, 100, 50, 50] {
+                assert!(!a.from_desktop(percent, SET, still(50), at(time)));
+            }
         }
-        assert!(!a.is_user(0, SET, still(50), at(200)));
-        assert!(!a.is_user(50, SET, still(50), at(205)));
-        assert!(!a.is_user(50, SET, moved(0), at(300)));
+        assert!(!a.from_desktop(50, SET, moved(0), at(300)));
     }
 
     #[test]
-    fn late_confirmations_in_order_are_not_an_excursion() {
+    fn repeats_from_upower_alone_are_not_choices() {
+        let mut a = used();
+        for percent in [0, 50, 100] {
+            assert!(!a.from_upower(percent, still(50), at(5)));
+        }
+    }
+
+    #[test]
+    fn late_confirmations_are_not_a_detour() {
         let mut a = Announcements::default();
-        a.writing(50, at(0));
-        a.writing(100, at(1));
-        assert!(!a.is_user(50, SET, still(100), at(2)));
-        assert!(!a.is_user(100, SET, still(100), at(2)));
+        write(&mut a, 50, at(0));
+        write(&mut a, 100, at(10));
+        for percent in [50, 100] {
+            assert!(!a.from_upower(percent, still(100), at(50)));
+        }
+        for percent in [50, 100] {
+            assert!(!a.from_desktop(percent, SET, still(100), at(50)));
+        }
+    }
+
+    #[test]
+    fn late_confirmation_and_repeat_together_are_not_a_detour() {
+        let mut a = Announcements::default();
+        write(&mut a, 50, at(0));
+        write(&mut a, 100, at(10));
+        for percent in [50, 100] {
+            assert!(!a.from_desktop(percent, SET, still(100), at(10)));
+        }
+        assert!(!a.from_desktop(50, SET, still(100), at(20)), "repeat");
+        assert!(!a.from_upower(50, still(100), at(20)), "late");
+    }
+
+    #[test]
+    fn detour_is_a_choice_in_any_order_of_the_buses() {
+        let mut a = used();
+        assert!(!a.from_upower(0, still(50), at(9)));
+        assert!(!a.from_upower(50, still(50), at(9)));
+        assert!(a.from_desktop(0, SET, still(50), at(9)));
+
+        let mut a = used();
+        assert!(!a.from_desktop(0, SET, still(50), at(9)));
+        assert!(!a.from_desktop(50, SET, still(50), at(9)));
+        assert!(a.from_upower(0, still(50), at(9)));
+    }
+
+    #[test]
+    fn unrelated_reports_are_not_a_detour() {
+        let mut a = used();
+        assert!(!a.from_upower(0, still(50), at(9)));
+        assert!(!a.from_desktop(100, SET, still(50), at(9)), "other level");
+        assert!(!a.from_desktop(0, SET, still(50), at(20)), "other time");
     }
 
     #[test]
     fn user_changes_are_choices() {
-        assert!(used().is_user(100, SET, still(50), at(9)), "never ours");
-        assert!(used().is_user(0, SET, moved(0), at(9)), "matches hardware");
-        assert!(used().is_user(0, "Toggle", moved(100), at(9)));
-        assert!(used().is_user(50, "StepUp", still(50), at(9)));
-        assert!(used().is_user(0, "internal", still(50), at(9)));
-    }
-
-    #[test]
-    fn leaving_and_returning_is_a_choice() {
-        let mut a = used();
-        a.is_user(0, SET, still(50), at(9));
-        assert!(a.is_user(50, SET, still(50), at(9)));
+        let mut a = Announcements::default();
+        write(&mut a, 50, at(0));
+        assert!(a.from_desktop(100, SET, still(50), at(9)), "never ours");
+        assert!(used().from_desktop(0, SET, moved(0), at(9)));
+        assert!(used().from_desktop(0, "Toggle", moved(100), at(9)));
+        assert!(used().from_desktop(50, "StepUp", still(50), at(9)));
+        assert!(used().from_desktop(0, "internal", still(50), at(9)));
     }
 
     #[test]
     fn failed_writes_expect_nothing() {
         let mut a = used();
-        a.writing(0, at(5));
-        a.write_failed();
-        assert!(a.is_user(0, SET, moved(0), at(6)));
+        write(&mut a, 0, at(5));
+        a.desktop_failed();
+        a.upower_failed();
+        assert!(!a.from_upower(0, still(50), at(6)));
+        assert!(a.from_desktop(0, SET, still(50), at(6)));
     }
 }

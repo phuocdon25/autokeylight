@@ -48,12 +48,87 @@ pub enum Written {
 struct Led {
     name: String,
     path: PathBuf,
-    /// Tells a device from another one that later got the same name.
-    inode: u64,
+    identity: Identity,
     max: u32,
     /// GNOME and UPower's legacy object act on "the" keyboard. That is only
     /// certainly this one if there is no other.
     only: bool,
+}
+
+/// Recognises a keyboard. Names are reused, so they do not suffice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    name: String,
+    /// Changes whenever the kernel registers the device anew.
+    inode: u64,
+    /// Stays the same when the same device is registered again; `None` if
+    /// that cannot be told.
+    hardware: Option<String>,
+}
+
+impl Identity {
+    fn read(name: &str, led: &Path) -> Result<Self, Fault> {
+        let inode = fs::metadata(led)
+            .map_err(|error| Fault::io(led, &error))?
+            .ino();
+        Ok(Self {
+            name: name.to_owned(),
+            inode,
+            hardware: hardware_identity(led),
+        })
+    }
+
+    /// The same registration, or provably the same hardware.
+    pub fn same_device(&self, other: &Self) -> bool {
+        self.name == other.name
+            && (self.inode == other.inode
+                || (self.hardware.is_some() && self.hardware == other.hardware))
+    }
+}
+
+/// Removable devices are identified by their serial number, built-in ones by
+/// their place in the system.
+fn hardware_identity(led: &Path) -> Option<String> {
+    let device = fs::canonicalize(led.join("device")).ok()?;
+    let attribute = |path: &Path, name: &str| {
+        let text = fs::read_to_string(path.join(name)).ok()?;
+        Some(text.trim().to_owned()).filter(|text| !text.is_empty())
+    };
+    for path in device.ancestors() {
+        let uevent = attribute(path, "uevent").unwrap_or_default();
+        let field = |key: &str| {
+            uevent
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .filter(|value| !value.is_empty())
+        };
+        if let (Some(id), Some(unique)) = (field("HID_ID="), field("HID_UNIQ=")) {
+            return Some(format!("hid {id} {unique}"));
+        }
+        if let Some(vendor) = attribute(path, "idVendor") {
+            // Without a serial number, another keyboard of the same model in
+            // the same port would look alike.
+            let product = attribute(path, "idProduct")?;
+            let serial = attribute(path, "serial")?;
+            return Some(format!("usb {vendor}:{product} {serial}"));
+        }
+    }
+    let place: Vec<_> = device
+        .iter()
+        .map(|part| without_counter(&part.to_string_lossy()))
+        .collect();
+    Some(format!("built-in {}", place.join("/")))
+}
+
+/// Removes the running number the kernel gives to HID (`0018:04F3:3134.0002`)
+/// and input (`input12`) devices at each registration.
+fn without_counter(part: &str) -> String {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_hexdigit());
+    match part.split_once('.') {
+        Some((id, count)) if id.matches(':').count() == 2 && digits(count) => id.to_owned(),
+        _ if part.strip_prefix("input").is_some_and(digits) => "input".to_owned(),
+        _ => part.to_owned(),
+    }
 }
 
 pub struct Keyboard<B> {
@@ -106,7 +181,7 @@ impl<B: BacklightBus> Keyboard<B> {
     pub fn still_valid(&mut self) -> Result<bool, Fault> {
         let found = find_led(&self.root, self.configured.as_deref())?;
         let led = self.led()?;
-        let same = (&found.name, found.inode, found.max) == (&led.name, led.inode, led.max);
+        let same = found.identity == led.identity && found.max == led.max;
         if same {
             // Another keyboard may have come or gone beside a configured one.
             self.led = Some(found);
@@ -116,6 +191,15 @@ impl<B: BacklightBus> Keyboard<B> {
 
     pub fn forget(&mut self) {
         self.led = None;
+    }
+
+    pub fn identity(&self) -> Option<&Identity> {
+        self.led.as_ref().map(|led| &led.identity)
+    }
+
+    /// Nothing announced so far concerns the keyboard now in use.
+    pub fn new_device(&mut self) {
+        self.announcements.new_device();
     }
 
     pub fn name(&self) -> Option<&str> {
@@ -179,7 +263,29 @@ impl<B: BacklightBus> Keyboard<B> {
             percent: to_percent(self.level()?, self.led()?.max),
             moved,
         };
-        Ok(self.announcements.is_user(percent, source, hardware, now))
+        Ok(self
+            .announcements
+            .from_desktop(percent, source, hardware, now))
+    }
+
+    /// Whether UPower's report of a write to `level` proves a user's doing.
+    pub fn written_by_user(
+        &mut self,
+        level: u32,
+        moved: bool,
+        now: Duration,
+    ) -> Result<bool, Fault> {
+        let led = self.led()?;
+        if !led.only || level > led.max {
+            // It may be about another keyboard.
+            return Ok(false);
+        }
+        let percent = to_percent(level, led.max);
+        let hardware = Hardware {
+            percent: to_percent(self.level()?, led.max),
+            moved,
+        };
+        Ok(self.announcements.from_upower(percent, hardware, now))
     }
 
     /// Changes the level from `previous` to `level` and verifies the result.
@@ -196,12 +302,21 @@ impl<B: BacklightBus> Keyboard<B> {
     pub fn write(&mut self, level: u32, previous: u32, now: Duration) -> Result<Written, Fault> {
         let led = self.led()?.clone();
         let level = level.min(led.max);
-        if self.desktop_percent()?.is_some() {
+        if let Some(cached) = self.desktop_percent()? {
             let percent = to_percent(level, led.max);
             let nearest = from_percent(percent, led.max);
-            self.announcements.writing(percent, now);
+            // GNOME asks UPower to write only if its cache differs.
+            let forwarded = cached != to_percent(nearest, led.max);
+            self.announcements.writing_desktop(percent, now);
+            if forwarded {
+                self.announcements
+                    .writing_upower(to_percent(nearest, led.max), now);
+            }
             if let Err(fault) = self.bus.desktop_set(percent) {
-                self.announcements.write_failed();
+                self.announcements.desktop_failed();
+                if forwarded {
+                    self.announcements.upower_failed();
+                }
                 return Err(fault);
             }
             let actual = self.read_back(nearest)?;
@@ -225,19 +340,28 @@ impl<B: BacklightBus> Keyboard<B> {
             }
         }
         let before = self.level()?;
-        if let Err(upower) = self.bus.upower_set(&led.name, level)
-            && let Err(logind) = self.bus.logind_set(&led.name, level)
-        {
+        self.announcements
+            .writing_upower(to_percent(level, led.max), now);
+        if let Err(upower) = self.bus.upower_set(&led.name, level) {
+            self.announcements.upower_failed();
+            let Err(logind) = self.bus.logind_set(&led.name, level) else {
+                return self.verify(level, before);
+            };
             return Err(Fault::new(
                 logind.kind,
                 format!("cannot set {}: {upower}; {logind}", led.name),
             ));
         }
+        self.verify(level, before)
+    }
+
+    fn verify(&self, level: u32, before: u32) -> Result<Written, Fault> {
+        let name = &self.led()?.name;
         match self.read_back(level)? {
             actual if actual == level => Ok(Written::Verified),
             actual if actual == before => Err(Fault::new(
                 FaultKind::Rejected,
-                format!("{} accepted level {level} but stayed at {actual}", led.name),
+                format!("{name} accepted level {level} but stayed at {actual}"),
             )),
             _ => Ok(Written::Superseded),
         }
@@ -339,14 +463,78 @@ fn open_led(root: &Path, name: String, only: bool) -> Result<Led, Fault> {
     }
     let brightness = path.join("brightness");
     fs::metadata(&brightness).map_err(|error| Fault::io(&brightness, &error))?;
-    let inode = fs::metadata(&path)
-        .map_err(|error| Fault::io(&path, &error))?
-        .ino();
+    let identity = Identity::read(&name, &path)?;
     Ok(Led {
         name,
         path,
-        inode,
+        identity,
         max,
         only,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A LED below `device`, whose directories have the given attributes.
+    fn led(root: &Path, device: &str, attributes: &[(&str, &str)]) -> Option<String> {
+        let device = root.join(device);
+        let led = device.join("leds/x::kbd_backlight");
+        fs::create_dir_all(&led).unwrap();
+        for (path, value) in attributes {
+            fs::write(root.join(path), value).unwrap();
+        }
+        symlink(&device, led.join("device")).unwrap();
+        hardware_identity(&led)
+    }
+
+    #[test]
+    fn built_in_devices_are_known_by_their_place() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = led(dir.path(), "pci/VPC2004:00", &[]);
+        assert!(first.is_some());
+        assert_ne!(first, led(dir.path(), "pci/VPC2004:01", &[]));
+        // The running numbers differ after a new registration.
+        let before = led(dir.path(), "i2c/0018:04F3:3134.0002/input/input7", &[]);
+        let after = led(dir.path(), "i2c/0018:04F3:3134.0005/input/input31", &[]);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn removable_devices_need_a_serial_number() {
+        let usb = |serial: &str| {
+            let dir = tempfile::TempDir::new().unwrap();
+            fs::create_dir_all(dir.path().join("usb1/1-1/1-1:1.0")).unwrap();
+            let mut attributes = vec![
+                ("usb1/1-1/idVendor", "05ac\n"),
+                ("usb1/1-1/idProduct", "024f\n"),
+                ("usb1/1-1/1-1:1.0/uevent", "HID_ID=1\nHID_UNIQ=\n"),
+            ];
+            if !serial.is_empty() {
+                attributes.push(("usb1/1-1/serial", serial));
+            }
+            led(dir.path(), "usb1/1-1/1-1:1.0", &attributes)
+        };
+        assert_eq!(usb(""), None);
+        assert_eq!(usb("A1"), usb("A1"));
+        assert_ne!(usb("A1"), usb("B2"));
+    }
+
+    #[test]
+    fn bluetooth_devices_are_known_by_their_address() {
+        let hid = |address: &str| {
+            let dir = tempfile::TempDir::new().unwrap();
+            fs::create_dir_all(dir.path().join("uhid/0005:1.0001")).unwrap();
+            let uevent = format!("HID_ID=0005:1\nHID_UNIQ={address}\n");
+            led(
+                dir.path(),
+                "uhid/0005:1.0001",
+                &[("uhid/0005:1.0001/uevent", &uevent)],
+            )
+        };
+        assert_eq!(hid("aa:bb"), hid("aa:bb"));
+        assert_ne!(hid("aa:bb"), hid("aa:cc"));
+    }
 }

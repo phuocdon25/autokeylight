@@ -8,7 +8,7 @@ use crate::{
     config::Config,
     engine::{Engine, Gates},
     fault::{Backoff, Fault},
-    keyboard::{BacklightBus, Keyboard, Written},
+    keyboard::{BacklightBus, Identity, Keyboard, Written},
     sensor::{LightProxy, Sensor},
     session::SessionPort,
     status::{Mode, Status},
@@ -30,6 +30,8 @@ pub enum Event {
     SensorService,
     /// The keyboard level may have changed.
     Keyboard,
+    /// UPower wrote a level to the hardware.
+    Written(u32),
     /// GNOME announced a keyboard brightness.
     Desktop { percent: i32, source: String },
     /// The machine is about to sleep (`true`) or woke up (`false`).
@@ -44,8 +46,9 @@ pub struct Controller<P, B, S> {
     engine: Engine,
     sensor: Sensor<P>,
     keyboard: Keyboard<B>,
-    /// Name of the keyboard that was controlled last.
-    last_keyboard: Option<String>,
+    /// The keyboard that was controlled last.
+    last_keyboard: Option<Identity>,
+    last_sensor: Option<String>,
     session: S,
     gates: Gates,
     unclassified_since: Option<Duration>,
@@ -72,6 +75,7 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             sensor,
             keyboard,
             last_keyboard: None,
+            last_sensor: None,
             session,
             gates: Gates {
                 paused,
@@ -141,11 +145,18 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             Event::Light => self.sensor_poll = now,
             Event::Keyboard => self.observe_keyboard(false, now),
             Event::Desktop { percent, source } => {
-                let moved = self.unclassified_since.is_some()
-                    || self.keyboard.level().ok() != self.engine.level();
+                let moved = self.moved();
                 let user = self
                     .keyboard
                     .announced_by_user(percent, &source, moved, now)
+                    .unwrap_or(false);
+                self.observe_keyboard(user, now);
+            }
+            Event::Written(level) => {
+                let moved = self.moved();
+                let user = self
+                    .keyboard
+                    .written_by_user(level, moved, now)
                     .unwrap_or(false);
                 self.observe_keyboard(user, now);
             }
@@ -212,7 +223,7 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
         let (refusal, locked) = match self.session.session() {
             Ok(session) => (
                 session.may_control().err().map(str::to_owned),
-                session.locked,
+                session.locked || session.blank,
             ),
             Err(fault) => {
                 let reason = format!("cannot determine the login session: {fault}");
@@ -293,15 +304,17 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
         } else if self.keyboard_retry.ready(now) {
             match self.keyboard.discover() {
                 Ok((level, max)) => {
-                    let name = self.keyboard.name().unwrap_or_default().to_owned();
+                    let name = self.keyboard.name().unwrap_or_default();
                     note(&format!("keyboard {name}, level {level} of {max}"));
-                    if self
-                        .last_keyboard
-                        .replace(name.clone())
-                        .is_some_and(|last| last != name)
+                    let identity = self.keyboard.identity().cloned();
+                    let last = std::mem::replace(&mut self.last_keyboard, identity);
+                    if let (Some(last), Some(current)) = (&last, &self.last_keyboard)
+                        && !last.same_device(current)
                     {
-                        // Choices and glow belong to the other keyboard.
+                        // Choices, glow and announcements belong to the other.
+                        note("this is a different keyboard, starting afresh");
                         self.engine.resume_automation();
+                        self.keyboard.new_device();
                     }
                     self.keyboard_fault = None;
                     self.write_fault = None;
@@ -335,7 +348,7 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
         match self.keyboard.still_valid() {
             Ok(true) => return true,
             Ok(false) => {
-                note("the keyboard was replaced");
+                note("the keyboard was registered anew");
                 self.keyboard.forget();
                 self.engine.set_keyboard(None);
                 self.settle_classification();
@@ -353,6 +366,11 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
         self.engine.set_keyboard(None);
         self.settle_classification();
         self.sync_gates(now);
+    }
+
+    /// Whether the hardware is at a level that is not accounted for yet.
+    fn moved(&self) -> bool {
+        self.unclassified_since.is_some() || self.keyboard.level().ok() != self.engine.level()
     }
 
     /// Reads the hardware and works out what a change means. `user` is set
@@ -446,6 +464,10 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             }
             let source = self.sensor.describe().unwrap_or_default();
             note(&format!("light sensor: {source}"));
+            let last = self.last_sensor.replace(source.clone());
+            if last.is_some_and(|last| last != source) {
+                self.engine.sensor_changed();
+            }
         } else if now < self.sensor_poll {
             return;
         }

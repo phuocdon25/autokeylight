@@ -369,6 +369,7 @@ fn locking_the_screen_right_after_input_is_dimming_too() {
     laptop.run(6.0);
     laptop.user(|world| {
         world.idle = Duration::ZERO; // Super+L
+        world.lock(true);
         world.gnome_idle(true);
     });
     laptop.run(600.0);
@@ -548,18 +549,25 @@ fn reviewed_delayed_glow_is_bounded() {
     assert!(laptop.writes().len() <= 3, "{:?}", laptop.writes());
 }
 
-/// Slower or stronger than anything that can be learned: the changes must
-/// still become rare instead of going on forever.
+/// Slow, strong and irregular feedback: it may take a few more cycles, but
+/// then it has to stop for good, and real light must still get through.
 #[test]
 fn unlearnable_feedback_is_damped() {
     let slow: fn(u32) -> f64 = |level| 27.5 * level as f64;
     let strong: fn(u32) -> f64 = |level| 400.0 * level as f64;
-    for (lag, glow, stability_seconds) in [
-        (25.0, slow, 5.0),
-        (0.0, strong, 5.0),
-        (0.0, strong, 1.0),
-        (0.0, strong, 60.0),
+    let irregular = [5.0, 30.0, 12.0, 21.0, 8.0];
+    for (lags, glow, stability_seconds, most) in [
+        (&[25.0][..], slow, 5.0, 5),
+        (&[25.0], slow, 1.0, 5),
+        (&[60.0], slow, 5.0, 5),
+        (&[90.0], slow, 5.0, 5),
+        (&[0.0], strong, 5.0, 5),
+        (&[0.0], strong, 1.0, 5),
+        (&[0.0], strong, 60.0, 5),
+        (&irregular, slow, 5.0, 12),
+        (&irregular, slow, 1.0, 12),
     ] {
+        let case = format!("lags {lags:?}, stability {stability_seconds}");
         let config = Config {
             stability_seconds,
             ..Config::default()
@@ -567,18 +575,194 @@ fn unlearnable_feedback_is_damped() {
         let mut laptop = Laptop::with(10.0, 2, 0, config);
         laptop.user(|world| {
             world.glow = glow;
+            world.lag = Duration::from_secs_f64(lags[0]);
+            world.lags = lags.iter().map(|&s| Duration::from_secs_f64(s)).collect();
+        });
+        laptop.run(1200.0);
+        let writes = laptop.writes();
+        assert!(writes.len() <= most, "{case}: {writes:?}");
+        assert_eq!(laptop.level(), 2, "{case}: dark room");
+        laptop.run(7200.0);
+        assert_eq!(laptop.writes(), writes, "{case}: kept toggling");
+        // The room gets bright by itself: the usual response, and no return.
+        laptop.hold(900.0, stability_seconds + 1.0);
+        assert_eq!(laptop.level(), 0, "{case}: real light ignored");
+        laptop.run(600.0);
+        assert_eq!(laptop.writes().len(), writes.len() + 1, "{case}");
+    }
+}
+
+/// Random rooms, keyboards, sensors and settings; the same ones every time.
+/// Slow and gradual sensors may take up to an hour of ever rarer attempts, but
+/// then nothing may change any more. `part` allows running them side by side.
+fn random_feedback_settles(part: u64) {
+    let failures: Vec<_> = (0..60)
+        .filter_map(|case| random_feedback(part, case).err())
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn random_feedback(part: u64, case: u64) -> Result<(), String> {
+    {
+        // SplitMix64
+        let mut state = (part * 1000 + case).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut random = |low: f64, high: f64| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            low + (high - low) * ((z ^ (z >> 31)) as f64 / u64::MAX as f64)
+        };
+        let max = [1, 2, 3, 255][random(0.0, 3.99) as usize];
+        let full = random(0.0, 140.0);
+        let lag = random(0.0, 1.0).powi(3) * 60.0;
+        let smoothing = [0.0, 0.0, random(0.5, 12.0)][random(0.0, 2.99) as usize];
+        let room = random(0.0, 80.0);
+        let stability_seconds = [1.0, 2.0, 5.0, 5.0, 20.0][random(0.0, 4.99) as usize];
+        let noise: Vec<f64> = (0..997).map(|_| random(-0.7, 0.7)).collect();
+        let what = format!(
+            "part {part}, case {case}: max {max}, glow {full:.0}, lag {lag:.1}, \
+             smoothing {smoothing:.1}, room {room:.1}, stability {stability_seconds}"
+        );
+        let config = Config {
+            stability_seconds,
+            ..Config::default()
+        };
+        let mut laptop = Laptop::with(room, max, 0, config);
+        laptop.user(|world| {
+            world.full_glow = full;
             world.lag = Duration::from_secs_f64(lag);
+            world.smoothing = smoothing;
+            world.noise = noise;
         });
         laptop.run(3600.0);
-        let first = laptop.writes().len();
-        assert!(first <= 26, "lag {lag}: {first} changes in the first hour");
+        let writes = laptop.writes();
+        if writes.len() > 30 {
+            return Err(format!("{what}: {writes:?}"));
+        }
         laptop.run(3600.0);
-        let second = laptop.writes().len() - first;
-        assert!(
-            second <= 14,
-            "lag {lag}: {second} changes in the second hour"
-        );
+        if laptop.writes() != writes {
+            return Err(format!("{what}: kept toggling"));
+        }
+        laptop.hold(900.0, 60.0);
+        if laptop.level() != 0 {
+            return Err(format!("{what}: real light ignored"));
+        }
+        laptop.hold(room, 3600.0);
+        let back = laptop.writes().len();
+        laptop.run(3600.0);
+        if laptop.writes().len() != back {
+            return Err(format!("{what}: toggling again"));
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn random_feedback_settles_1() {
+    random_feedback_settles(1);
+}
+
+#[test]
+fn random_feedback_settles_2() {
+    random_feedback_settles(2);
+}
+
+#[test]
+fn random_feedback_settles_3() {
+    random_feedback_settles(3);
+}
+
+#[test]
+fn random_feedback_settles_4() {
+    random_feedback_settles(4);
+}
+
+#[test]
+fn gradual_sensors_settle_too() {
+    for smoothing in [1.0, 4.0, 15.0] {
+        for room in [2.0, 10.0, 25.0, 35.0] {
+            let case = format!("smoothing {smoothing}, room {room}");
+            let mut laptop = Laptop::new(room);
+            laptop.user(|world| {
+                world.glow = |level| 27.5 * level as f64;
+                world.smoothing = smoothing;
+            });
+            laptop.run(1200.0);
+            let writes = laptop.writes();
+            assert!(writes.len() <= 8, "{case}: {writes:?}");
+            laptop.run(3600.0);
+            assert_eq!(laptop.writes(), writes, "{case}: kept toggling");
+            laptop.hold(300.0, 120.0);
+            assert_eq!(laptop.level(), 0, "{case}: real light ignored");
+        }
+    }
+}
+
+/// Without any glow, each change of the room gets the normal response, no
+/// matter how often it changed before.
+#[test]
+fn independent_light_changes_are_never_delayed() {
+    for period in [7.0, 20.0, 45.0] {
+        let mut laptop = Laptop::new(5.0);
+        laptop.run(20.0);
+        for round in 0..8 {
+            laptop.hold(400.0, 5.2);
+            assert_eq!(laptop.level(), 0, "period {period}, round {round}");
+            laptop.run(period - 5.2);
+            laptop.hold(5.0, 5.2);
+            assert_eq!(laptop.level(), 2, "period {period}, round {round}");
+            laptop.run(period - 5.2);
+        }
+    }
+}
+
+/// Moderate light, irregular as in reality. After any calm period a change
+/// gets the normal response, both ways.
+#[test]
+fn history_does_not_delay_a_later_change() {
+    for (bright, periods) in [
+        (400.0, [20.0, 20.0, 20.0]),
+        (100.0, [20.0, 20.0, 20.0]),
+        (100.0, [9.0, 14.0, 31.0]),
+        (70.0, [6.0, 6.0, 6.0]),
+    ] {
+        for calm in [60.0, 1800.0] {
+            let case = format!("{bright} lux, {periods:?}, calm {calm}");
+            let mut laptop = Laptop::new(5.0);
+            laptop.run(20.0);
+            for period in periods {
+                laptop.hold(bright, period);
+                laptop.hold(5.0, period);
+            }
+            laptop.run(calm);
+            assert_eq!(laptop.level(), 2, "{case}");
+            laptop.hold(bright, 5.2);
+            assert_eq!(laptop.level(), 0, "{case}: delayed");
+        }
+    }
+}
+
+/// The one ambiguous case: a lamp switched with the same delay after the
+/// keyboard, several times. It is mistaken for glow, but the experiment
+/// finds out, and the mistake is not repeated.
+#[test]
+fn lamp_in_step_with_the_keyboard_is_found_out() {
+    let mut laptop = Laptop::new(5.0);
+    laptop.run(5.0); // on
+    laptop.run(3.0);
+    laptop.hold(100.0, 5.1); // off
+    laptop.run(3.0);
+    laptop.hold(5.0, 5.1); // on
+    laptop.run(3.0);
+    laptop.hold(100.0, 70.0);
+    assert_eq!(laptop.level(), 0, "longer than the experiment takes");
+    let writes = laptop.writes();
+    laptop.run(3600.0);
+    assert_eq!(laptop.writes(), writes);
+    laptop.hold(5.0, 60.0);
+    laptop.hold(100.0, 5.2);
+    assert_eq!(laptop.level(), 0);
 }
 
 /// Covering the sensor with a hand looks much like glow. Whatever is learned
@@ -636,6 +820,18 @@ fn no_write_when_hardware_and_menu_already_match() {
     laptop.run(60.0);
     laptop.assert_everywhere(0);
     assert!(laptop.world.borrow().attempts.is_empty());
+}
+
+#[test]
+fn correcting_the_menu_takes_a_single_write() {
+    let mut laptop = Laptop::new(30.0);
+    laptop.run(6.0);
+    laptop.user(|world| world.set_hardware(0));
+    laptop.run(10.0);
+    laptop.hold(70.0, 600.0);
+    laptop.assert_everywhere(0);
+    assert_eq!(laptop.writes(), [1, 0]);
+    assert_eq!(laptop.world.borrow().attempts.len(), 2);
 }
 
 #[test]
@@ -742,18 +938,89 @@ fn old_confirmations_do_not_become_choices() {
     assert_eq!(laptop.writes(), [1, 2]);
 }
 
+#[test]
+fn repeats_of_several_old_values_do_not_become_choices() {
+    let repeat = |percent| Event::Desktop {
+        percent,
+        source: "set property".into(),
+    };
+    for order in [[50, 100], [100, 50], [50, 50]] {
+        for spacing in [0.0, 0.3] {
+            let mut laptop = Laptop::new(30.0);
+            laptop.run(20.0);
+            laptop.hold(5.0, 20.0);
+            laptop.hold(100.0, 4.0);
+            for percent in order {
+                laptop.event(repeat(percent));
+                laptop.run(spacing);
+            }
+            laptop.run(1.2);
+            laptop.assert_everywhere(0);
+            assert_eq!(laptop.mode(), Mode::Automatic, "{order:?}");
+            assert_eq!(laptop.writes(), [1, 2, 0]);
+        }
+    }
+}
+
+/// UPower's confirmations are late, while GNOME repeats an old one.
+#[test]
+fn late_upower_confirmations_do_not_support_a_repeat() {
+    let mut laptop = Laptop::new(30.0);
+    laptop.world.borrow_mut().hold_notifications = true;
+    laptop.run(5.0);
+    laptop.hold(5.0, 5.0);
+    let held: Vec<_> = laptop.world.borrow_mut().held.drain(..).collect();
+    laptop.world.borrow_mut().hold_notifications = false;
+    let (upower, desktop): (Vec<_>, Vec<_>) = held
+        .into_iter()
+        .partition(|event| matches!(event, Event::Written(_)));
+    assert_eq!((upower.len(), desktop.len()), (2, 2));
+    laptop.world.borrow_mut().events.extend(desktop.clone());
+    laptop.run(3.0);
+    laptop.world.borrow_mut().events.extend(upower);
+    laptop.world.borrow_mut().events.extend(desktop);
+    laptop.run(3.0);
+    assert_eq!((laptop.level(), laptop.mode()), (2, Mode::Automatic));
+}
+
+/// Repeats must not hide a real choice made at the same time.
+#[test]
+fn choice_among_repeats_is_kept() {
+    let mut laptop = Laptop::new(5.0);
+    laptop.run(6.0);
+    laptop.hold(100.0, 6.0);
+    laptop.hold(5.0, 4.0);
+    for percent in [100, 0] {
+        laptop.user(|world| {
+            world.events.push_back(Event::Desktop {
+                percent,
+                source: "set property".into(),
+            })
+        });
+    }
+    laptop.user(|world| {
+        world.quick_settings(100);
+        world.quick_settings(0);
+    });
+    laptop.run(30.0);
+    laptop.assert_everywhere(0);
+    assert_eq!(laptop.mode(), Mode::ManualOverride);
+}
+
 // --- lock screen --------------------------------------------------------------------
 
 #[test]
 fn nothing_is_written_while_locked() {
-    for blank in [true, false] {
+    // Locked but visible; blank but not locked; both, and GNOME dims.
+    for (lock, blank) in [(true, false), (false, true), (true, true)] {
         let mut laptop = Laptop::new(100.0);
         laptop.run(6.0);
         laptop.user(|world| {
+            if lock {
+                world.lock(true);
+            }
             if blank {
-                world.gnome_idle(true)
-            } else {
-                world.lock(true)
+                world.gnome_idle(true);
             }
         });
         laptop.hold(5.0, 120.0);
@@ -763,11 +1030,17 @@ fn nothing_is_written_while_locked() {
             0,
             "sensor in use while locked"
         );
+        if lock && blank {
+            // The lock screen wakes up first.
+            laptop.user(|world| world.gnome_idle(false));
+            laptop.run(30.0);
+            assert_eq!((laptop.level(), laptop.mode()), (0, Mode::Locked));
+        }
         laptop.user(|world| {
-            if blank {
-                world.gnome_idle(false)
+            if lock {
+                world.lock(false);
             } else {
-                world.lock(false)
+                world.gnome_idle(false);
             }
         });
         laptop.run(4.8);
@@ -929,6 +1202,77 @@ fn choice_for_one_keyboard_does_not_apply_to_another() {
     let status = laptop.controller.status(now);
     assert_eq!(status.keyboard.as_deref(), Some("other::kbd_backlight"));
     assert_eq!(status.mode, Mode::Automatic);
+}
+
+/// A new registration of the LED: is it the same keyboard?
+#[test]
+fn replaced_keyboard_starts_afresh_but_a_reconnected_one_does_not() {
+    let serial = |serial| {
+        [
+            ("idVendor", "05ac"),
+            ("idProduct", "024f"),
+            ("serial", serial),
+        ]
+    };
+    let (a, b) = (serial("A"), serial("B"));
+    let built_in: &[(&str, &str)] = &[];
+    let nameless = &a[..2];
+    for (before, after, same) in [
+        (Some(&a[..]), Some(&a[..]), true),
+        (Some(built_in), Some(built_in), true),
+        (Some(&a[..]), Some(&b[..]), false),
+        (Some(nameless), Some(nameless), false),
+        (None, None, false),
+    ] {
+        let mut laptop = Laptop::new(30.0);
+        laptop.user(|world| world.describe(before));
+        laptop.run(6.0);
+        laptop.user(|world| world.quick_settings(0));
+        laptop.run(3.0);
+        laptop.user(|world| world.reregister(after));
+        laptop.run(12.0);
+        let expected = if same {
+            (0, Mode::ManualOverride)
+        } else {
+            (1, Mode::Automatic)
+        };
+        assert_eq!((laptop.level(), laptop.mode()), expected, "{after:?}");
+    }
+}
+
+#[test]
+fn keyboard_replaced_during_suspend_starts_afresh() {
+    for replaced in [true, false] {
+        let mut laptop = Laptop::new(30.0);
+        laptop.run(6.0);
+        laptop.user(|world| world.quick_settings(0));
+        laptop.run(3.0);
+        laptop.event(Event::Sleep(true));
+        if replaced {
+            laptop.user(|world| world.reregister(None));
+        }
+        laptop.event(Event::Sleep(false));
+        laptop.run(12.0);
+        assert_eq!(laptop.level(), u32::from(replaced));
+    }
+}
+
+#[test]
+fn glow_is_learned_again_for_a_replaced_keyboard() {
+    let mut laptop = Laptop::new(10.0);
+    laptop.user(|world| world.glow = |level| 27.5 * level as f64);
+    laptop.run(60.0);
+    assert_eq!(laptop.writes(), [2, 0, 2]);
+    laptop.user(|world| {
+        world.reregister(None);
+        world.glow = |_| 0.0;
+    });
+    laptop.hold(70.0, 8.0);
+    assert_eq!(
+        laptop.level(),
+        0,
+        "compensated glow the new one does not have"
+    );
 }
 
 #[test]
