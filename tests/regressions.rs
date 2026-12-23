@@ -364,6 +364,51 @@ fn idle_dimming_is_not_a_manual_choice() {
 }
 
 #[test]
+fn locking_the_screen_right_after_input_is_dimming_too() {
+    let mut laptop = Laptop::new(5.0);
+    laptop.run(6.0);
+    laptop.user(|world| {
+        world.idle = std::time::Duration::ZERO; // Super+L
+        world.gnome_idle(true);
+    });
+    laptop.run(600.0);
+    assert_eq!((laptop.level(), laptop.mode()), (0, Mode::DesktopIdle));
+    assert_eq!(laptop.writes(), [2]);
+}
+
+#[test]
+fn own_confirmation_arriving_after_dimming_is_not_a_choice() {
+    let mut laptop = Laptop::new(5.0);
+    laptop.world.borrow_mut().hold_notifications = true;
+    laptop.run(5.0);
+    assert_eq!(laptop.writes(), [2]);
+    laptop.user(|world| world.gnome_idle(true));
+    let held: Vec<_> = laptop.world.borrow_mut().held.drain(..).collect();
+    laptop.world.borrow_mut().hold_notifications = false;
+    for event in held {
+        laptop.event(event);
+    }
+    laptop.run(10.0);
+    assert_eq!((laptop.level(), laptop.mode()), (0, Mode::DesktopIdle));
+}
+
+#[test]
+fn stale_off_restored_after_idle_is_corrected() {
+    // The keyboard is already off when GNOME dims, so that goes unnoticed.
+    let mut laptop = Laptop::new(100.0);
+    laptop.run(6.0);
+    laptop.user(|world| world.gnome_idle(true));
+    laptop.hold(5.0, 60.0);
+    laptop.user(|world| world.gnome_idle(false));
+    for _ in 0..12 {
+        laptop.run(1.0);
+        laptop.user(|world| world.idle = std::time::Duration::ZERO); // typing
+    }
+    laptop.assert_everywhere(2);
+    assert_eq!(laptop.mode(), Mode::Automatic);
+}
+
+#[test]
 fn stale_level_restored_after_idle_is_corrected() {
     let mut laptop = Laptop::new(5.0);
     laptop.run(6.0);

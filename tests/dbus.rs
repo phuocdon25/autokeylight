@@ -166,8 +166,16 @@ fn owned<'a>(value: impl Into<Variant<'a>>) -> OwnedVariant {
     value.into().try_into().unwrap()
 }
 
+/// Replaces the level in one step: unlike a file being rewritten, a sysfs
+/// attribute is never seen empty.
+fn set_hardware(state: &State, level: u32) {
+    let new = state.brightness.with_file_name("new");
+    fs::write(&new, format!("{level}\n")).unwrap();
+    fs::rename(new, &state.brightness).unwrap();
+}
+
 fn write(state: &mut State, level: u32, by: &'static str) {
-    fs::write(&state.brightness, format!("{level}\n")).unwrap();
+    set_hardware(state, level);
     state.writes.push(by);
 }
 
@@ -403,7 +411,7 @@ impl Desktop {
         {
             let mut state = self.state.lock().unwrap();
             state.gnome_cache = level;
-            fs::write(&state.brightness, level.to_string()).unwrap();
+            set_hardware(&state, level);
         }
         let (path, interface, member, body) = upower_signal(UPOWER_LEGACY, level);
         block_on(body.emit(&self.system, path, interface, member));

@@ -18,8 +18,6 @@ use std::{path::Path, time::Duration};
 /// How long GNOME gets to announce a user's change before a level change is
 /// examined for other causes.
 const CLASSIFY_AFTER: Duration = Duration::from_secs(1);
-/// GNOME dims after a much longer idle time than this, and undims at once.
-const IDLE: Duration = Duration::from_secs(10);
 const SESSION_CHECK: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +43,9 @@ pub struct Controller<P, B, S> {
     session: S,
     gates: Gates,
     unclassified_since: Option<Duration>,
+    /// Level before the unclassified change.
+    level_before: u32,
+    dimmed_since: Duration,
     keyboard_retry: Backoff,
     sensor_retry: Backoff,
     keyboard_poll: Duration,
@@ -71,6 +72,8 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
                 ..Gates::default()
             },
             unclassified_since: None,
+            level_before: 0,
+            dimmed_since: Duration::ZERO,
             keyboard_retry: Backoff::default(),
             sensor_retry: Backoff::default(),
             keyboard_poll: Duration::ZERO,
@@ -280,11 +283,9 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
             Ok(level) => level,
             Err(fault) => return self.keyboard_lost(fault, now),
         };
-        if level != known {
-            self.keyboard.outside_change();
-        }
         if self.gates.paused || self.gates.asleep || self.gates.inactive {
             if level != known {
+                self.keyboard.outside_change();
                 self.engine.set_level(level);
             }
             return;
@@ -295,6 +296,7 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
         }
         if user || !matches!(self.keyboard.desktop_percent(), Ok(Some(_))) {
             self.settle_classification();
+            self.keyboard.outside_change();
             self.gates.dimmed = false;
             note(&format!("level {level} chosen by the user"));
             self.engine.manual_level(level);
@@ -302,7 +304,9 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
         } else if level != known {
             // GNOME announces every change a user makes, but not its own idle
             // dimming. Wait for the announcement before deciding.
-            self.unclassified_since = Some(now);
+            if self.unclassified_since.replace(now).is_none() {
+                self.level_before = known;
+            }
             self.engine.outside_level(level);
             self.sync_gates(now);
         }
@@ -310,7 +314,11 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
 
     /// Resolves a change that nobody announced.
     fn classify(&mut self, now: Duration) {
-        if self.gates.dimmed && self.keyboard.bus.idle_time().is_none_or(|idle| idle < IDLE) {
+        // Input after the dimming means that the user is back. Usually GNOME
+        // has restored the level by then, but not if it was off before.
+        let dimmed_for = now.saturating_sub(self.dimmed_since);
+        if self.gates.dimmed && (self.keyboard.bus.idle_time()).is_none_or(|idle| idle < dimmed_for)
+        {
             self.gates.dimmed = false;
             self.sync_gates(now);
             self.engine.desktop_restored(now);
@@ -321,7 +329,8 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
         {
             return;
         }
-        self.settle_classification();
+        let since = self.unclassified_since.take().unwrap_or(now);
+        self.keyboard.outside_change();
         let (Some(level), Some(max)) = (self.engine.level(), self.keyboard.max()) else {
             return self.sync_gates(now);
         };
@@ -329,8 +338,9 @@ impl<P: LightProxy, B: BacklightBus, S: SessionPort> Controller<P, B, S> {
         // means that another program changed the hardware.
         let by_desktop = self.keyboard.desktop_percent() == Ok(Some(to_percent(level, max)));
         match self.keyboard.bus.idle_time() {
-            Some(idle) if by_desktop => {
-                self.gates.dimmed = idle >= IDLE;
+            Some(_) if by_desktop => {
+                self.gates.dimmed = level < self.level_before;
+                self.dimmed_since = since;
                 self.sync_gates(now);
                 self.engine.desktop_restored(now);
             }

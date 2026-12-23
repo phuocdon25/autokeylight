@@ -156,8 +156,12 @@ impl World {
         }
     }
 
-    /// GNOME turns the idle keyboard off, or back on. Not announced.
+    /// GNOME turns the keyboard off when the session is idle or locked, or
+    /// back on after user input. Not announced.
     pub fn gnome_idle(&mut self, idle: bool) {
+        if !idle {
+            self.idle = Duration::ZERO;
+        }
         let gnome = self.gnome.as_mut().unwrap();
         let level = if idle {
             gnome.undim = Some(gnome.cache);
@@ -167,11 +171,6 @@ impl World {
         };
         let changed = gnome.cache != level;
         gnome.cache = level;
-        self.idle = if idle {
-            Duration::from_secs(300)
-        } else {
-            Duration::ZERO
-        };
         if changed {
             self.upower(level, false).unwrap();
         }
@@ -305,7 +304,11 @@ impl Laptop {
         let end = self.world.borrow().now + Duration::from_secs_f64(seconds);
         self.pump();
         while self.world.borrow().now < end {
-            self.world.borrow_mut().now += STEP;
+            {
+                let mut world = self.world.borrow_mut();
+                world.now += STEP;
+                world.idle += STEP;
+            }
             self.pump();
         }
     }
