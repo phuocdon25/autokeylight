@@ -1,0 +1,44 @@
+.TH AUTOKEYLIGHT 1 2026-12-23 "autokeylight 0.1.0" "User Commands"
+.SH NAME
+autokeylight \- automatic keyboard backlight driven by ambient light
+.SH SYNOPSIS
+.B autokeylight
+.RB { status " [" \-\-json "] | " pause " | " resume " | " daemon }
+.SH DESCRIPTION
+Turns the keyboard backlight to maximum below 15 lux, to half below 40 lux and
+off from 60 lux, once the light has been stable for 5 seconds. A level chosen
+by hand is kept until the light calls for a different one.
+.PP
+The work is done by the user service
+.BR autokeylight.service ,
+which starts with the graphical session.
+.SH COMMANDS
+.TP
+.B status
+Show the light sensor, keyboard, level, mode and any problem.
+.B \-\-json
+prints the same as JSON.
+.TP
+.B pause
+Stop changing the brightness and leave it as it is. Lasts until
+.B resume
+or logout.
+.TP
+.B resume
+Return to automatic control. Ends a pause or a manual override.
+.TP
+.B daemon
+Run the service in the foreground. Normally started by systemd.
+.SH FILES
+.TP
+.I ~/.config/autokeylight/config.toml
+Optional configuration. See
+.IR /usr/share/doc/autokeylight/examples/config.toml .
+.SH EXIT STATUS
+0 on success, 1 if the service is not running or reports an error, 2 for wrong
+usage, 78 if the configuration is invalid
+.RB ( daemon
+only).
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1)

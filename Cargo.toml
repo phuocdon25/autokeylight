@@ -24,4 +24,5 @@ unsafe_code = "forbid"
 
 [profile.release]
 lto = "thin"
-strip = "debuginfo"
+# Split into the -dbgsym package by dh_strip.
+debug = "line-tables-only"

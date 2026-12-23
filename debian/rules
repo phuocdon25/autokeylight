@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+
+# Crates are downloaded by cargo, pinned with checksums in Cargo.lock.
+# Everything else stays inside the build tree.
+export CARGO_HOME ?= $(CURDIR)/debian/cargo-home
+unexport CARGO_TARGET_DIR
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cargo test --release --locked --all-features
+endif
+
+override_dh_auto_install:
+	install -Dm755 target/release/autokeylight debian/autokeylight/usr/bin/autokeylight
+
+override_dh_auto_clean:
+	rm -rf debian/cargo-home
