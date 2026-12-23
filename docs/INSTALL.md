@@ -24,7 +24,7 @@ the same purpose (kb-autolight, wluma, clight), disable it first.
 | Command | Effect |
 | --- | --- |
 | `autokeylight status` | Sensor, light, keyboard, level, mode and problems. `--json` for scripts. |
-| `autokeylight pause` | Leaves the brightness alone until `resume` or logout. |
+| `autokeylight pause` | Leaves the brightness alone until `resume` or logout. Survives a restart of the service, but not `systemctl --user stop`. |
 | `autokeylight resume` | Automatic control again; also ends a manual override. |
 
 Brightness keys and the Keyboard control in Quick Settings work as before. A
