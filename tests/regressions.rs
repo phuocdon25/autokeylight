@@ -470,6 +470,8 @@ fn settles(glow: fn(u32) -> f64) {
 }
 
 fn settles_with(glow: fn(u32) -> f64, lag: f64, stability: f64) {
+    // More time only for sensors or settings slower than the usual ones.
+    let extra = (lag + stability - 5.0).max(0.0);
     for room in (0..70).step_by(3) {
         let case = format!("room {room}, lag {lag}, stability {stability}");
         let config = Config {
@@ -481,12 +483,12 @@ fn settles_with(glow: fn(u32) -> f64, lag: f64, stability: f64) {
             world.glow = glow;
             world.lag = Duration::from_secs_f64(lag);
         });
-        laptop.run(120.0 + 6.0 * (lag + stability));
+        laptop.run(120.0 + 6.0 * extra);
         let settled = laptop.writes();
         assert!(settled.len() <= 6, "{case}: {settled:?}");
         laptop.run(600.0);
         assert_eq!(laptop.writes(), settled, "{case}: kept toggling");
-        laptop.hold(200.0, 30.0 + 3.0 * (lag + stability));
+        laptop.hold(200.0, 30.0 + 3.0 * extra);
         assert_eq!(laptop.level(), 0, "{case}: not off");
     }
 }
