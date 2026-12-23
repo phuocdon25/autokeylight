@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: format
+            run: cargo fmt --check
+          - name: clippy
+            run: cargo clippy --locked --all-targets --all-features -- -D warnings
+          - name: test
+            run: cargo test --locked --all-features
+          - name: release build
+            run: cargo build --locked --release
+    name: ${{ matrix.name }}
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates cargo clippy dbus-daemon gcc libc6-dev rustfmt
+        env:
+          DEBIAN_FRONTEND: noninteractive
+      - uses: actions/checkout@v7
+      - run: ${{ matrix.run }}
+
+  package:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cargo dbus-daemon debhelper lintian
+        env:
+          DEBIAN_FRONTEND: noninteractive
+      - uses: actions/checkout@v7
+      - run: dpkg-buildpackage --no-sign --build=binary
+      - run: lintian --allow-root --fail-on error ../*.changes
+      - run: mkdir dist && mv ../autokeylight_*.deb dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: dist/
+
+  install:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: dist
+      - run: tests/package/run.sh dist/autokeylight_*.deb
