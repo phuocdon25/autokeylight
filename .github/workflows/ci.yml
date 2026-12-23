@@ -33,7 +33,7 @@ jobs:
       - run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates cargo clippy dbus-daemon gcc libc6-dev rustfmt
+            ca-certificates cargo dbus-daemon gcc libc6-dev rust-clippy rustfmt
         env:
           DEBIAN_FRONTEND: noninteractive
       - uses: actions/checkout@v7
